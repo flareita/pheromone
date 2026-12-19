@@ -1,0 +1,277 @@
+//! Signed node records spread by gossip, in binary (SPEC.md 6).
+
+use crate::identity::{Identity, PublicId, SIG_LEN};
+use crate::names;
+use crate::wire::{Buf, Rd};
+use anyhow::{Result, bail};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+/// Longest a record may live.
+pub const MAX_LIFE: u64 = 6 * 3600;
+/// Clock difference tolerated for records from the future.
+pub const SKEW: u64 = 600;
+pub const MAX_ENDPOINTS: usize = 4;
+/// Most users a router vouches for in one record.
+pub const MAX_LINKED: usize = 1000;
+/// Largest encoded record: a router with every link listed.
+pub const MAX_RECORD: usize = 4096 + SIG_LEN + MAX_LINKED * 16;
+/// The node left: its last record, sent when it quits. The only flag of
+/// the protocol: the other bits belong to the application.
+pub const FLAG_OFFLINE: u8 = 4;
+/// The flags an application may set in its record.
+pub const APP_FLAGS: u8 = !FLAG_OFFLINE;
+
+const EP_VIA: u8 = 1;
+const EP_V4: u8 = 4;
+const EP_V6: u8 = 6;
+
+/// How to reach a node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Endpoint {
+    /// A router's address.
+    Direct(SocketAddr),
+    /// Linked to the router with this key.
+    Via([u8; 32]),
+}
+
+impl Endpoint {
+    fn write(&self, b: &mut Buf) {
+        match self {
+            Endpoint::Direct(SocketAddr::V4(a)) => b.u8(EP_V4).raw(&a.ip().octets()).u16(a.port()),
+            Endpoint::Direct(SocketAddr::V6(a)) => b.u8(EP_V6).raw(&a.ip().octets()).u16(a.port()),
+            Endpoint::Via(k) => b.u8(EP_VIA).raw(k),
+        };
+    }
+
+    fn read(r: &mut Rd) -> Result<Endpoint> {
+        Ok(match r.u8()? {
+            EP_V4 => {
+                let ip = Ipv4Addr::from(r.array::<4>()?);
+                Endpoint::Direct(SocketAddr::new(IpAddr::V4(ip), r.u16()?))
+            }
+            EP_V6 => {
+                let ip = Ipv6Addr::from(r.array::<16>()?);
+                Endpoint::Direct(SocketAddr::new(IpAddr::V6(ip), r.u16()?))
+            }
+            EP_VIA => Endpoint::Via(r.array::<32>()?),
+            t => bail!("unknown endpoint type {t}"),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Record {
+    pub key: PublicId,
+    pub name: String,
+    pub country: String,
+    pub flags: u8,
+    pub endpoints: Vec<Endpoint>,
+    /// Routers only: node IDs of the users with a live link.
+    pub linked: Vec<[u8; 16]>,
+    pub issued: u64,
+    pub expires: u64,
+    pub pow: u64,
+}
+
+impl Record {
+    fn body(&self) -> Vec<u8> {
+        let mut b = Buf::default();
+        self.key.write(&mut b);
+        b.str(&self.name);
+        let c = self.country.as_bytes();
+        b.raw(if c.len() == 2 { c } else { &[0, 0] }).u8(self.flags);
+        b.u8(self.endpoints.len() as u8);
+        for e in &self.endpoints {
+            e.write(&mut b);
+        }
+        b.u16(self.linked.len() as u16);
+        for id in &self.linked {
+            b.raw(id);
+        }
+        b.u64(self.issued).u64(self.expires).u64(self.pow);
+        b.0
+    }
+
+    /// Signs the record for the network `net`. The caller supplies a
+    /// valid name claim.
+    pub fn sign(&self, net: &str, id: &Identity) -> Vec<u8> {
+        let body = self.body();
+        let sig = id.sign(&signed(net, &body));
+        let mut out = body;
+        out.extend_from_slice(&sig);
+        out
+    }
+
+    /// Decodes and checks everything that does not depend on the time. A
+    /// record of another network fails the claim and the signature.
+    pub fn decode(bytes: &[u8], net: &str) -> Result<Record> {
+        if bytes.len() > MAX_RECORD {
+            bail!("record too large");
+        }
+        let mut r = Rd(bytes);
+        let key = PublicId::read(&mut r)?;
+        let name = r.str()?;
+        let country = match r.array::<2>()? {
+            [0, 0] => String::new(),
+            c => String::from_utf8(c.to_vec()).unwrap_or_default(),
+        };
+        let flags = r.u8()?;
+        let n = r.u8()? as usize;
+        if n > MAX_ENDPOINTS {
+            bail!("too many endpoints");
+        }
+        let endpoints = (0..n).map(|_| Endpoint::read(&mut r)).collect::<Result<Vec<_>>>()?;
+        let n = r.u16()? as usize;
+        if n > MAX_LINKED {
+            bail!("too many linked users");
+        }
+        let linked = (0..n).map(|_| r.array::<16>()).collect::<Result<Vec<_>>>()?;
+        let (issued, expires, pow) = (r.u64()?, r.u64()?, r.u64()?);
+        let body_len = bytes.len() - r.0.len();
+        let sig = r.take(SIG_LEN)?;
+        if !r.0.is_empty() {
+            bail!("trailing bytes");
+        }
+        if !names::valid_name(&name) {
+            bail!("bad name");
+        }
+        if !names::valid_country(&country) {
+            bail!("bad country");
+        }
+        if expires < issued || expires - issued > MAX_LIFE {
+            bail!("bad lifetime");
+        }
+        if !names::check_claim(net, key.as_bytes(), &name, pow) {
+            bail!("name not claimed");
+        }
+        // Last: the signature is the expensive check.
+        key.verify(&signed(net, &bytes[..body_len]), sig)
+            .map_err(|_| anyhow::anyhow!("bad record signature"))?;
+        Ok(Record { key, name, country, flags, endpoints, linked, issued, expires, pow })
+    }
+
+    pub fn fresh(&self, now: u64) -> bool {
+        self.issued <= now + SKEW && self.expires > now
+    }
+
+    pub fn direct(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.endpoints.iter().filter_map(|e| match e {
+            Endpoint::Direct(a) => Some(*a),
+            Endpoint::Via(_) => None,
+        })
+    }
+
+    pub fn via(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
+        self.endpoints.iter().filter_map(|e| match e {
+            Endpoint::Via(k) => Some(*k),
+            Endpoint::Direct(_) => None,
+        })
+    }
+}
+
+fn signed(net: &str, body: &[u8]) -> Vec<u8> {
+    let mut data = crate::handshake::label(net, "record ");
+    data.extend_from_slice(body);
+    data
+}
+
+pub fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != 2 * N {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+pub fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::testing::{NET, ident};
+
+    pub fn make(seed: u8, name: &str, endpoints: Vec<Endpoint>, issued: u64) -> (Identity, Vec<u8>) {
+        let id = ident(seed);
+        let rec = Record {
+            key: id.public().clone(),
+            name: name.into(),
+            country: "IT".into(),
+            flags: 1,
+            endpoints,
+            linked: vec![],
+            issued,
+            expires: issued + 3600,
+            pow: names::claim(NET, id.public().as_bytes(), name),
+        };
+        let bytes = rec.sign(NET, &id);
+        (id, bytes)
+    }
+
+    #[test]
+    fn round_trip() {
+        let eps = vec![
+            Endpoint::Direct("1.2.3.4:11".parse().unwrap()),
+            Endpoint::Direct("[2001:db8::1]:11".parse().unwrap()),
+            Endpoint::Via([7; 32]),
+        ];
+        let (id, bytes) = make(1, "flare", eps.clone(), 1000);
+        let r = Record::decode(&bytes, NET).unwrap();
+        assert_eq!(&r.key, id.public());
+        assert_eq!(r.name, "flare");
+        assert_eq!(r.endpoints, eps);
+        assert!(r.fresh(2000) && !r.fresh(5000) && !r.fresh(0));
+        assert_eq!(r.direct().count(), 2);
+        assert_eq!(r.via().count(), 1);
+    }
+
+    #[test]
+    fn tampering_is_caught() {
+        let (_, bytes) = make(1, "flare", vec![], 1000);
+        for i in [0, 40, 2000, bytes.len() - SIG_LEN - 1, bytes.len() - SIG_LEN + 3, bytes.len() - 1] {
+            let mut b = bytes.clone();
+            b[i] ^= 1;
+            assert!(Record::decode(&b, NET).is_err(), "byte {i}");
+        }
+    }
+
+    #[test]
+    fn rules_are_enforced() {
+        let id = ident(3);
+        let good = Record {
+            key: id.public().clone(),
+            name: "flare".into(),
+            country: "IT".into(),
+            flags: 0,
+            endpoints: vec![],
+            linked: vec![[5; 16], [6; 16]],
+            issued: 1000,
+            expires: 2000,
+            pow: names::claim(NET, id.public().as_bytes(), "flare"),
+        };
+        assert!(Record::decode(&good.sign(NET, &id), NET).is_ok());
+        assert!(Record::decode(&good.sign(NET, &id), "other").is_err(), "another network");
+        let mut r = good.clone();
+        r.name = "Flare".into();
+        assert!(Record::decode(&r.sign(NET, &id), NET).is_err());
+        let mut r = good.clone();
+        r.country = "XX".into();
+        assert!(Record::decode(&r.sign(NET, &id), NET).is_err());
+        let mut r = good.clone();
+        r.expires = r.issued + MAX_LIFE + 1;
+        assert!(Record::decode(&r.sign(NET, &id), NET).is_err());
+        let mut r = good.clone();
+        r.name = "other".into(); // claim was for "flare"
+        if !names::check_claim(NET, id.public().as_bytes(), "other", r.pow) {
+            assert!(Record::decode(&r.sign(NET, &id), NET).is_err());
+        }
+    }
+}
