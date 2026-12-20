@@ -3,7 +3,7 @@
 
 use crate::ants::Ants;
 use crate::cipher::Kind as Cipher;
-use crate::handshake::{self, Established, Me, Peer};
+use crate::handshake::{self, DialledItself, Established, Hellos, Me, Peer};
 use crate::hosts::Hosts;
 use crate::identity::{Identity, fingerprint, parse_fingerprint};
 use crate::known::{Known, Seen};
@@ -14,7 +14,7 @@ use crate::session::Session;
 use crate::wire::{Frame, Msg, Sender, Service, SessionKind};
 use anyhow::{Context, Result, anyhow, bail};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -161,6 +161,10 @@ const GOSSIP_FANOUT: usize = 3;
 const MAX_INCOMING: usize = 256;
 /// Frames one gossip session may carry.
 const MAX_GOSSIP_FRAMES: usize = 64;
+/// A copy of this identity seen online is reported for this long after the
+/// last sign of it: a copy that was stopped is forgotten. A router copy
+/// signs a record every 5 minutes and is shown online for 20.
+const CONFLICT_HOLD: u64 = 30 * 60;
 /// Calls ringing here at once. More are dropped.
 const MAX_RINGS: usize = 32;
 
@@ -305,8 +309,19 @@ pub struct Node {
     unmapped: AtomicBool,
     /// The Arc this node lives in, for threads started from `&self`.
     weak: Weak<Node>,
-    /// Another copy of this identity was seen online.
-    conflict: AtomicBool,
+    /// When another copy of this identity was last seen online, 0 never.
+    conflict: AtomicU64,
+    /// The hellos of the handshakes we start, to tell a connection to
+    /// ourselves from a copy of the identity.
+    hellos: Hellos,
+    /// Addresses that turned out to be our own, such as a seed that names
+    /// this very node. They are never dialled again.
+    own_addrs: Mutex<HashSet<SocketAddr>>,
+}
+
+/// Whether a copy last seen at `seen` (0 never) still counts at `t`.
+fn conflict_now(seen: u64, t: u64) -> bool {
+    seen > 0 && t.saturating_sub(seen) < CONFLICT_HOLD
 }
 
 fn family(ip: &IpAddr) -> usize {
@@ -390,7 +405,9 @@ impl Node {
             mapping: Mutex::new(None),
             unmapped: AtomicBool::new(false),
             weak: weak.clone(),
-            conflict: AtomicBool::new(false),
+            conflict: AtomicU64::new(0),
+            hellos: Hellos::default(),
+            own_addrs: Mutex::new(HashSet::new()),
         });
         for l in listeners {
             let n = Arc::clone(&node);
@@ -531,14 +548,16 @@ impl Node {
         self.links_in.lock().unwrap().len()
     }
 
-    /// True when another copy of this identity was seen online.
+    /// True when another copy of this identity was seen online in the last
+    /// `CONFLICT_HOLD` seconds.
     pub fn identity_conflict(&self) -> bool {
-        self.conflict.load(Ordering::Relaxed)
+        conflict_now(self.conflict.load(Ordering::Relaxed), now())
     }
 
     pub(super) fn note_conflict(&self, why: &str) {
-        if !self.conflict.swap(true, Ordering::Relaxed) {
-            self.log(&format!("WARNING: the same identity is online elsewhere ({why}); stop one copy"));
+        let t = now();
+        if !conflict_now(self.conflict.swap(t, Ordering::Relaxed), t) {
+            self.log(&format!("WARNING: the same identity is online elsewhere ({why}). Stop one copy."));
         }
     }
 
@@ -591,7 +610,9 @@ impl Node {
     fn hs_out(&self, s: TcpStream, expect: Option<[u8; 32]>) -> Result<Conn> {
         s.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         s.set_nodelay(true)?;
-        let conn = handshake::initiate(s.try_clone()?, s.try_clone()?, &self.me(), |p| {
+        let addr = s.peer_addr().ok();
+        let hellos = Some(&self.hellos);
+        let done = handshake::initiate_with(s.try_clone()?, s.try_clone()?, &self.me(), hellos, |p| {
             if p.key.as_bytes() == &self.me_key() {
                 self.note_conflict("this node's key answered at another address");
             }
@@ -599,7 +620,13 @@ impl Node {
                 Some(k) if p.key.as_bytes() != &k => bail!("a different node answered"),
                 _ => Ok(()),
             }
-        })?;
+        });
+        if let (Err(e), Some(a)) = (&done, addr)
+            && e.is::<DialledItself>()
+        {
+            self.own_addrs.lock().unwrap().insert(a);
+        }
+        let conn = done?;
         s.set_read_timeout(None)?;
         Ok(conn)
     }
@@ -607,7 +634,7 @@ impl Node {
     fn hs_in(&self, s: TcpStream) -> Result<Conn> {
         s.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         s.set_nodelay(true)?;
-        let conn = handshake::respond(s.try_clone()?, s.try_clone()?, &self.me())?;
+        let conn = handshake::respond_with(s.try_clone()?, s.try_clone()?, &self.me(), Some(&self.hellos))?;
         s.set_read_timeout(None)?;
         Ok(conn)
     }
@@ -616,6 +643,9 @@ impl Node {
     fn reach_addr(&self, addr: SocketAddr, key: Option<[u8; 32]>) -> Result<Conn> {
         if !self.allowed(&addr.ip()) {
             bail!("{addr} is not a local address and this node talks only to local ones");
+        }
+        if self.own_addrs.lock().unwrap().contains(&addr) {
+            return Err(DialledItself.into());
         }
         self.hs_out(dial(addr, None, DIAL_TIMEOUT)?, key)
     }

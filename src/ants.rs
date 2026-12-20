@@ -325,8 +325,11 @@ impl Ants {
                 ["r", bytes, verified, rest @ ..] if rest.len() <= 1 => {
                     let Some(b) = hexbytes(bytes) else { continue };
                     // Restore without touching the name table loaded above.
+                    // A record of our own, from when this identity ran
+                    // elsewhere, is not a node of the colony.
                     if let Ok(rec) = Record::decode(&b, &self.net)
                         && rec.fresh(now)
+                        && rec.key.as_bytes() != &self.me
                     {
                         let v = verified.parse().unwrap_or(0);
                         let saved = rest.first().and_then(|s| s.parse::<u64>().ok());
@@ -662,6 +665,25 @@ mod tests {
         // A sequence near its end.
         let end = epoch_line.rsplit_once(' ').unwrap().0.to_string() + &format!(" {}", SEQ_MASK - SEQ_GAP);
         assert_eq!(reload(format!("{end}\n{rest}")), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn our_own_record_is_not_loaded() {
+        let dir = temp("own");
+        let path = dir.join("ants.cache");
+        let (id, a) = make(1, "flare", direct(), 1000);
+        let (_, b) = make(2, "other", direct(), 1000);
+        // Saved by a node that knew flare, which now imports its identity.
+        let mut there = Ants::new([0; 32], NET);
+        there.add(&a, 1000).unwrap();
+        there.add(&b, 1000).unwrap();
+        there.save(&path, 1000).unwrap();
+        let mut here = Ants::new(*id.public().as_bytes(), NET);
+        here.load(&path, 1000);
+        let names: Vec<_> = here.list(1000).iter().map(|e| e.rec.name.clone()).collect();
+        assert_eq!(names, vec!["other"]);
+        assert!(here.owns("flare", id.public().as_bytes()), "the name stays ours");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

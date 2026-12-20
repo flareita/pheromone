@@ -1,6 +1,6 @@
 [package]
 name = "pheromone"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 description = "pheromone, the antwire protocol: post-quantum sessions between nodes found by gossip, also behind NAT"
 license = "Apache-2.0"

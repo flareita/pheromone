@@ -102,6 +102,22 @@ are never stored.
 * A name that answers with a different key than before: the connection stops
   with a loud warning.
 
+### Copies of one identity
+
+An identity should run in one place at a time. A node reports another copy
+online for 30 minutes after the last sign of it, which is any of:
+
+* a handshake it started is answered by its own key
+* a connection arrives with its own key
+* a record of its own key arrives that is newer than the last one it signed
+  and names other endpoints (only once it signed one: a node that is not
+  listed, or has not signed yet, sees only records of earlier runs)
+
+A connection to itself, as when a seed names the node, is no copy. The node
+remembers the X25519 key of every hello it is sending. A hello that arrives
+with one of them is refused, both ends of the handshake end without a
+warning and the address is never dialled again.
+
 ### Networks
 
 Every node belongs to one network, named by the application with 1 to 32

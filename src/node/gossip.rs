@@ -14,12 +14,13 @@ impl Node {
     }
 
     /// Another copy of this identity online signs a newer record with
-    /// different addresses.
+    /// different addresses. Only once we signed one: before, or in a node
+    /// that is not listed, a record of ours is one of an earlier run.
     fn check_own_record(&self, rec: &Record) {
         if rec.key.as_bytes() == &self.me_key() {
             let other = {
                 let me = self.me.lock().unwrap();
-                rec.issued > me.issued && rec.endpoints != me.endpoints
+                me.record.is_some() && rec.issued > me.issued && rec.endpoints != me.endpoints
             };
             if other {
                 self.note_conflict("a newer signed record of this node names other addresses");
@@ -331,6 +332,8 @@ impl Node {
                 }
                 match self.gossip_with(a, None) {
                     Ok(()) => reached.push((a, None)),
+                    // A seed that names this very node.
+                    Err(e) if e.is::<DialledItself>() => self.debug(&format!("seed {seed} is this node")),
                     Err(e) => self.log(&format!("gossip with seed {seed} failed: {e:#}")),
                 }
             }

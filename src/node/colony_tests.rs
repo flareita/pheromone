@@ -255,6 +255,92 @@ fn a_held_record_is_confirmed_by_its_owner() {
 }
 
 #[test]
+fn a_node_that_dials_itself_sees_no_copy() {
+    let (n, _n) = node("mirror", Mode::Direct, None);
+    let own = SocketAddr::from(([127, 0, 0, 1], n.port()));
+    let e = n.gossip_with(own, None).unwrap_err();
+    assert!(e.is::<DialledItself>(), "{e:#}");
+    assert!(!n.identity_conflict(), "{}", n.status());
+    assert!(n.own_addrs.lock().unwrap().contains(&own));
+    // The address is not dialled again.
+    let start = Instant::now();
+    assert!(n.gossip_with(own, None).unwrap_err().is::<DialledItself>());
+    assert!(start.elapsed() < Duration::from_millis(50));
+    // Nor is it a copy for a node that has itself among its seeds.
+    n.tick();
+    assert!(!n.identity_conflict(), "{}", n.status());
+}
+
+/// A second folder holding the identity and name claim of `of`.
+fn copy_of(of: &Node, name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("pheromone-colony-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in ["identity.key", "name.claim"] {
+        std::fs::copy(of.dir.join(f), dir.join(f)).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn copies_of_one_identity_see_each_other() {
+    let (a, _a) = node("twin", Mode::Direct, None);
+    let (b, _b) = start_in(copy_of(&a, "twin-copy"), "twin", Mode::Direct, None, 0);
+    assert_eq!(a.me_key(), b.me_key());
+    assert!(!a.identity_conflict() && !b.identity_conflict());
+    a.gossip_with(SocketAddr::from(([127, 0, 0, 1], b.port())), None).unwrap();
+    assert!(a.identity_conflict(), "{}", a.status());
+    wait_for("the copy that answered sees it", Duration::from_secs(5), || b.identity_conflict());
+    assert!(b.status().starts_with("SAME IDENTITY ONLINE ELSEWHERE"));
+}
+
+#[test]
+fn a_conflict_is_forgotten_once_the_copy_is_gone() {
+    assert!(!conflict_now(0, 1000), "never seen");
+    assert!(conflict_now(1000, 1000));
+    assert!(conflict_now(1000, 1000 + CONFLICT_HOLD - 1));
+    assert!(!conflict_now(1000, 1000 + CONFLICT_HOLD));
+}
+
+/// A record of `n`'s own identity with an address it does not have.
+fn own_record_elsewhere(n: &Node, issued: u64) -> Vec<u8> {
+    Record {
+        key: n.id.public().clone(),
+        name: n.name().to_string(),
+        country: "IT".into(),
+        flags: 0,
+        endpoints: vec![Endpoint::Direct("192.0.2.1:11011".parse().unwrap())],
+        linked: vec![],
+        issued,
+        expires: issued + 3600,
+        pow: n.pow,
+    }
+    .sign(NET, &n.id)
+}
+
+#[test]
+fn records_of_an_earlier_run_are_no_copy() {
+    // Not listed: it never signs a record, so any of its own is old.
+    let dir = std::env::temp_dir().join(format!("pheromone-colony-{}-hidden", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Settings::new(NET, "hidden");
+    (s.port, s.country, s.mode, s.upnp, s.listed) = (0, "IT".into(), Mode::Direct, false, false);
+    let id = Identity::load_or_create(&dir.join("identity.key")).unwrap();
+    let (hidden, _h) = Node::start(s, id, dir, false).unwrap();
+    hidden.take_peers([9; 32], 0, vec![own_record_elsewhere(&hidden, now())]);
+    assert!(!hidden.identity_conflict(), "{}", hidden.status());
+    // A listed node that signed its record: a newer one with another
+    // address comes from a copy.
+    let (listed, _l) = node("shown", Mode::Direct, None);
+    listed.take_peers([9; 32], 0, vec![own_record_elsewhere(&listed, now() + 5)]);
+    assert!(!listed.identity_conflict(), "nothing signed yet: {}", listed.status());
+    listed.refresh_record();
+    listed.take_peers([9; 32], 0, vec![own_record_elsewhere(&listed, now() + 5)]);
+    assert!(listed.identity_conflict(), "{}", listed.status());
+}
+
+#[test]
 fn a_node_off_for_days_finds_the_colony_without_seeds() {
     let (hub, _h) = node("plaza", Mode::Direct, None);
     let (z, _z) = node("zelda", Mode::Direct, Some(hub.port()));

@@ -8,7 +8,9 @@ use hkdf::Hkdf;
 use ml_kem::kem::{Decapsulate, Encapsulate, Kem, TryKeyInit};
 use ml_kem::{KeyExport, MlKem768};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::sync::Mutex;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 const MAGIC: &[u8; 4] = b"AWIR";
@@ -40,6 +42,42 @@ pub struct Peer {
     pub name: String,
 }
 
+/// The handshakes a node is starting, by the X25519 key of their hello. A
+/// hello that reaches the same node again is a connection to itself, at one
+/// of its own addresses, whatever a NAT on the way did to them.
+#[derive(Default)]
+pub struct Hellos(Mutex<HashMap<[u8; 32], bool>>);
+
+impl Hellos {
+    fn start(&self, x: [u8; 32]) {
+        self.0.lock().unwrap().insert(x, false);
+    }
+
+    /// Forgets a hello, true when it came back to us.
+    fn end(&self, x: &[u8; 32]) -> bool {
+        self.0.lock().unwrap().remove(x).unwrap_or(false)
+    }
+
+    /// True when `x` is the hello of one of our own handshakes. It is noted
+    /// so that handshake ends with `DialledItself`.
+    fn came_back(&self, x: &[u8; 32]) -> bool {
+        self.0.lock().unwrap().get_mut(x).map(|back| *back = true).is_some()
+    }
+}
+
+/// The node reached is the very node that dialled: the address is one of
+/// its own. Not an error worth reporting, and not a copy of the identity.
+#[derive(Debug)]
+pub struct DialledItself;
+
+impl std::fmt::Display for DialledItself {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this address is the node's own")
+    }
+}
+
+impl std::error::Error for DialledItself {}
+
 pub struct Established<R: Read, W: Write> {
     pub tx: Sender<W>,
     pub rx: Receiver<R>,
@@ -49,13 +87,45 @@ pub struct Established<R: Read, W: Write> {
 
 /// Runs the initiator side. `check` sees the responder's identity before
 /// ours is sent and can refuse it (TOFU, expected key).
+#[cfg(any(test, feature = "test-util"))]
 pub fn initiate<R: Read, W: Write>(
-    mut r: R,
-    mut w: W,
+    r: R,
+    w: W,
     me: &Me,
     check: impl FnOnce(&Peer) -> Result<()>,
 ) -> Result<Established<R, W>> {
+    initiate_with(r, w, me, None, check)
+}
+
+/// Like `initiate`, for a node that also answers with `respond_with` and
+/// the same `hellos`. A handshake that reached that node fails with
+/// `DialledItself`.
+pub fn initiate_with<R: Read, W: Write>(
+    r: R,
+    w: W,
+    me: &Me,
+    hellos: Option<&Hellos>,
+    check: impl FnOnce(&Peer) -> Result<()>,
+) -> Result<Established<R, W>> {
     let x_secret = StaticSecret::from(rand::random::<[u8; 32]>());
+    let x_pub = *PublicKey::from(&x_secret).as_bytes();
+    if let Some(h) = hellos {
+        h.start(x_pub);
+    }
+    let done = initiate_from(r, w, me, x_secret, check);
+    match hellos {
+        Some(h) if h.end(&x_pub) => Err(DialledItself.into()),
+        _ => done,
+    }
+}
+
+fn initiate_from<R: Read, W: Write>(
+    mut r: R,
+    mut w: W,
+    me: &Me,
+    x_secret: StaticSecret,
+    check: impl FnOnce(&Peer) -> Result<()>,
+) -> Result<Established<R, W>> {
     let (dk, ek) = MlKem768::generate_keypair_from_rng(&mut rand::rng());
     let ciphers: Vec<&str> = me.ciphers.iter().map(|k| k.name()).collect();
 
@@ -98,11 +168,26 @@ pub fn initiate<R: Read, W: Write>(
 }
 
 /// Runs the responder side.
-pub fn respond<R: Read, W: Write>(mut r: R, mut w: W, me: &Me) -> Result<Established<R, W>> {
+#[cfg(any(test, feature = "test-util"))]
+pub fn respond<R: Read, W: Write>(r: R, w: W, me: &Me) -> Result<Established<R, W>> {
+    respond_with(r, w, me, None)
+}
+
+/// Like `respond`. A hello from one of the handshakes in `hellos` is
+/// refused with `DialledItself`.
+pub fn respond_with<R: Read, W: Write>(
+    mut r: R,
+    mut w: W,
+    me: &Me,
+    hellos: Option<&Hellos>,
+) -> Result<Established<R, W>> {
     let hello = read_plain(&mut r, MAX_HANDSHAKE)?;
     let mut rd = Rd(&hello);
     header(&mut rd)?;
     let x_peer = PublicKey::from(rd.array::<32>()?);
+    if hellos.is_some_and(|h| h.came_back(x_peer.as_bytes())) {
+        return Err(DialledItself.into());
+    }
     let ek = ml_kem::ml_kem_768::EncapsulationKey::new_from_slice(rd.take(EK_LEN)?)
         .map_err(|_| anyhow!("invalid ML-KEM key"))?;
     rd.take(32)?; // nonce
@@ -233,6 +318,40 @@ mod tests {
         let me = Me { net: "test", id: &id, name: "alice", ciphers: &ci };
         let a = initiate(s.try_clone().unwrap(), s, &me, check);
         (a, server.join().unwrap())
+    }
+
+    /// Both ends of one connection with the same identity, each with its
+    /// own `Hellos` when `shared` is false.
+    fn same_key(shared: bool) -> (Result<TcpConn>, Result<TcpConn>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let mine = std::sync::Arc::new(Hellos::default());
+        let theirs = if shared { mine.clone() } else { std::sync::Arc::new(Hellos::default()) };
+        let server = thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let id = ident(1);
+            let me = Me { net: "test", id: &id, name: "alice", ciphers: &Kind::ALL };
+            respond_with(s.try_clone().unwrap(), s, &me, Some(&theirs))
+        });
+        let s = TcpStream::connect(addr).unwrap();
+        let id = ident(1);
+        let me = Me { net: "test", id: &id, name: "alice", ciphers: &Kind::ALL };
+        let a = initiate_with(s.try_clone().unwrap(), s, &me, Some(&mine), |_| Ok(()));
+        let b = server.join().unwrap();
+        assert!(mine.0.lock().unwrap().is_empty(), "the hello is forgotten");
+        (a, b)
+    }
+
+    #[test]
+    fn a_hello_back_at_its_own_node_is_no_copy() {
+        let (a, b) = same_key(true);
+        assert!(a.err().unwrap().is::<DialledItself>());
+        assert!(b.err().unwrap().is::<DialledItself>());
+        // Two copies of one identity know nothing of each other's hellos:
+        // the handshake goes through and each sees its own key.
+        let (a, b) = same_key(false);
+        assert_eq!(&a.unwrap().peer.key, ident(1).public());
+        assert_eq!(&b.unwrap().peer.key, ident(1).public());
     }
 
     #[test]
