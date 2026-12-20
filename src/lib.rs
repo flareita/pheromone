@@ -60,7 +60,7 @@ pub use handshake::Peer;
 pub use identity::{Identity, PublicId, fingerprint, parse_fingerprint};
 pub use known::Seen;
 pub use log::{Level, Log};
-pub use names::{valid_country, valid_name};
+pub use names::{check_claim, claim, valid_country, valid_name};
 pub use node::{
     Ant, DEFAULT_PORT, GOODBYE_WAIT, Incoming, Mode, NO_DIRECT, NOT_AVAILABLE, Node, RING_TIMEOUT, Reach,
     Ring, Settings, cached_colony, clean,

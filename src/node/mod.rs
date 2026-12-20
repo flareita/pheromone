@@ -305,6 +305,8 @@ pub struct Node {
     unmapped: AtomicBool,
     /// The Arc this node lives in, for threads started from `&self`.
     weak: Weak<Node>,
+    /// Another copy of this identity was seen online.
+    conflict: AtomicBool,
 }
 
 fn family(ip: &IpAddr) -> usize {
@@ -388,6 +390,7 @@ impl Node {
             mapping: Mutex::new(None),
             unmapped: AtomicBool::new(false),
             weak: weak.clone(),
+            conflict: AtomicBool::new(false),
         });
         for l in listeners {
             let n = Arc::clone(&node);
@@ -528,6 +531,17 @@ impl Node {
         self.links_in.lock().unwrap().len()
     }
 
+    /// True when another copy of this identity was seen online.
+    pub fn identity_conflict(&self) -> bool {
+        self.conflict.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn note_conflict(&self, why: &str) {
+        if !self.conflict.swap(true, Ordering::Relaxed) {
+            self.log(&format!("WARNING: the same identity is online elsewhere ({why}); stop one copy"));
+        }
+    }
+
     /// True when others can reach us and we serve as a router.
     pub fn is_router(&self) -> bool {
         self.me.lock().unwrap().reach.iter().any(|r| r.ok == Some(true))
@@ -564,7 +578,8 @@ impl Node {
         };
         let linked = self.linked();
         let ants = if n == 1 { "ant" } else { "ants" };
-        format!("{reach}, {linked} linked now, {n} {ants} known")
+        let state = format!("{reach}, {linked} linked now, {n} {ants} known");
+        if self.identity_conflict() { format!("SAME IDENTITY ONLINE ELSEWHERE · {state}") } else { state }
     }
 
     // ------------------------------------------------------------ handshakes
@@ -576,9 +591,14 @@ impl Node {
     fn hs_out(&self, s: TcpStream, expect: Option<[u8; 32]>) -> Result<Conn> {
         s.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         s.set_nodelay(true)?;
-        let conn = handshake::initiate(s.try_clone()?, s.try_clone()?, &self.me(), |p| match expect {
-            Some(k) if p.key.as_bytes() != &k => bail!("a different node answered"),
-            _ => Ok(()),
+        let conn = handshake::initiate(s.try_clone()?, s.try_clone()?, &self.me(), |p| {
+            if p.key.as_bytes() == &self.me_key() {
+                self.note_conflict("this node's key answered at another address");
+            }
+            match expect {
+                Some(k) if p.key.as_bytes() != &k => bail!("a different node answered"),
+                _ => Ok(()),
+            }
         })?;
         s.set_read_timeout(None)?;
         Ok(conn)
@@ -621,6 +641,9 @@ impl Node {
                 let local = s.local_addr().ok();
                 match n.hs_in(s) {
                     Ok(conn) => {
+                        if conn.peer.key.as_bytes() == &n.me_key() {
+                            n.note_conflict("a connection arrived with this node's key");
+                        }
                         if let Some(l) = local {
                             n.saw_local(l.ip());
                         }

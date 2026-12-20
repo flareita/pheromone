@@ -13,6 +13,20 @@ impl Node {
         Ok(rec)
     }
 
+    /// Another copy of this identity online signs a newer record with
+    /// different addresses.
+    fn check_own_record(&self, rec: &Record) {
+        if rec.key.as_bytes() == &self.me_key() {
+            let other = {
+                let me = self.me.lock().unwrap();
+                rec.issued > me.issued && rec.endpoints != me.endpoints
+            };
+            if other {
+                self.note_conflict("a newer signed record of this node names other addresses");
+            }
+        }
+    }
+
     /// Adds a record. It is marked as confirmed when it belongs to the node
     /// at the other end and its addresses match what we saw.
     pub(super) fn learn(
@@ -27,6 +41,7 @@ impl Node {
             Ok(r) => r,
             Err(e) => return self.debug(&format!("record refused: {e:#}")),
         };
+        self.check_own_record(&rec);
         let (key, mine) = (*rec.key.as_bytes(), rec.key == peer.key);
         let confirmed = mine
             && (rec.via().next().is_some()
@@ -88,6 +103,7 @@ impl Node {
             records.iter().filter_map(|r| self.checked_record(r).ok().map(|rec| (rec, r))).collect();
         let mut ants = self.ants.lock().unwrap();
         for (rec, bytes) in good {
+            self.check_own_record(&rec);
             let _ = ants.add_decoded(rec, bytes, t);
         }
         drop(ants);
