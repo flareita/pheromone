@@ -37,15 +37,29 @@ impl Node {
         dialed: Option<SocketAddr>,
     ) {
         let t = now();
+        let confirms = |rec: &Record| {
+            rec.key == peer.key
+                && (rec.via().next().is_some()
+                    || rec.direct().any(|a| Some(a) == dialed || seen.is_some_and(|s| s.ip() == a.ip())))
+        };
+        // The record we already hold, as a peer announces it at every
+        // session: it may confirm it, nothing else to check.
+        {
+            let mut ants = self.ants.lock().unwrap();
+            if let Some(e) = ants.holding(bytes) {
+                let (key, confirmed) = (*e.rec.key.as_bytes(), confirms(&e.rec));
+                if confirmed && e.rec.fresh(t) {
+                    ants.verify(&key, t);
+                }
+                return;
+            }
+        }
         let rec = match self.checked_record(bytes) {
             Ok(r) => r,
             Err(e) => return self.debug(&format!("record refused: {e:#}")),
         };
         self.check_own_record(&rec);
-        let (key, mine) = (*rec.key.as_bytes(), rec.key == peer.key);
-        let confirmed = mine
-            && (rec.via().next().is_some()
-                || rec.direct().any(|a| Some(a) == dialed || seen.is_some_and(|s| s.ip() == a.ip())));
+        let (key, confirmed) = (*rec.key.as_bytes(), confirms(&rec));
         let mut ants = self.ants.lock().unwrap();
         if let Err(e) = ants.add_decoded(rec, bytes, t) {
             drop(ants);
@@ -98,9 +112,14 @@ impl Node {
     /// Takes the records of a Peers answer from `from` and keeps its cursor.
     pub(super) fn take_peers(&self, from: [u8; 32], cursor: u64, records: Vec<Vec<u8>>) {
         let t = now();
-        // Checked before the lock: the signatures take time.
+        // Records we hold already need nothing. The others are checked
+        // before the lock: the signatures take time.
+        let new: Vec<&Vec<u8>> = {
+            let ants = self.ants.lock().unwrap();
+            records.iter().filter(|r| ants.holding(r).is_none()).collect()
+        };
         let good: Vec<(Record, &Vec<u8>)> =
-            records.iter().filter_map(|r| self.checked_record(r).ok().map(|rec| (rec, r))).collect();
+            new.into_iter().filter_map(|r| self.checked_record(r).ok().map(|rec| (rec, r))).collect();
         let mut ants = self.ants.lock().unwrap();
         for (rec, bytes) in good {
             self.check_own_record(&rec);
@@ -262,10 +281,11 @@ impl Node {
                 }
             }
         }
-        let _ = self.ants.lock().unwrap().save(&self.dir.join("ants.cache"));
+        let t = now();
+        let _ = self.ants.lock().unwrap().save(&self.dir.join("ants.cache"), t);
         let mut hosts = self.hosts.lock().unwrap();
         hosts.prune(t);
-        let _ = hosts.save(&self.dir.join("hosts.cache"));
+        let _ = hosts.save(&self.dir.join("hosts.cache"), t);
     }
 
     /// Gossip sessions with up to `GOSSIP_FANOUT` routers: known ones first,

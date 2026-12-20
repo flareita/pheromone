@@ -14,19 +14,32 @@ use std::path::Path;
 /// A host not reached for this long is forgotten.
 pub const HOST_HOLD: u64 = 30 * 24 * 3600;
 pub const MAX_HOSTS: usize = 256;
+/// When only the times hosts answered changed, the book is saved at most
+/// this often.
+const RESAVE: u64 = 3600;
 
 #[derive(Default)]
 pub struct Hosts {
     /// Node key to the address we dialled, the last time it answered and
     /// the cursor of its last Peers.
     entries: HashMap<[u8; 32], (SocketAddr, u64, u64)>,
+    /// Something changed that must be saved at the next chance.
+    dirty: bool,
+    /// Only times changed since the last save: saved after `RESAVE`.
+    touched: bool,
+    /// When the book was last saved or loaded.
+    saved_at: u64,
 }
 
 impl Hosts {
     /// Notes that the node `key` answered at `addr`, which we dialled.
     pub fn remember(&mut self, key: [u8; 32], addr: SocketAddr, now: u64) {
         let cursor = self.cursor(&key);
-        self.entries.insert(key, (addr, now, cursor));
+        let old = self.entries.insert(key, (addr, now, cursor));
+        if old.is_none_or(|(a, _, _)| a != addr) {
+            self.dirty = true;
+        }
+        self.touched = true;
         if self.entries.len() > MAX_HOSTS {
             let oldest = self.entries.iter().min_by_key(|(_, (_, seen, _))| *seen).map(|(k, _)| *k);
             if let Some(k) = oldest {
@@ -41,8 +54,11 @@ impl Hosts {
     }
 
     pub fn set_cursor(&mut self, key: &[u8; 32], cursor: u64) {
-        if let Some(e) = self.entries.get_mut(key) {
+        if let Some(e) = self.entries.get_mut(key)
+            && e.2 != cursor
+        {
             e.2 = cursor;
+            self.dirty = true;
         }
     }
 
@@ -65,10 +81,19 @@ impl Hosts {
     }
 
     pub fn prune(&mut self, now: u64) {
+        let before = self.entries.len();
         self.entries.retain(|_, (_, seen, _)| now.saturating_sub(*seen) < HOST_HOLD);
+        if self.entries.len() != before {
+            self.dirty = true;
+        }
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
+    /// Saves the address book when something changed since the last save,
+    /// or only times did and the last save is `RESAVE` old.
+    pub fn save(&mut self, path: &Path, now: u64) -> Result<()> {
+        if !self.dirty && !(self.touched && now >= self.saved_at + RESAVE) {
+            return Ok(());
+        }
         let mut out = String::new();
         for (k, (a, seen, cursor)) in &self.entries {
             out += &format!("h {} {a} {seen} {cursor}\n", hex(k));
@@ -76,12 +101,14 @@ impl Hosts {
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, out)?;
         std::fs::rename(tmp, path)?;
+        (self.dirty, self.touched, self.saved_at) = (false, false, now);
         Ok(())
     }
 
     /// Loads a saved address book. Bad lines are skipped.
     pub fn load(&mut self, path: &Path, now: u64) {
         let Ok(text) = std::fs::read_to_string(path) else { return };
+        self.saved_at = now;
         for line in text.lines() {
             let p = line.split(' ').collect::<Vec<_>>();
             let (["h", key, addr, seen] | ["h", key, addr, seen, _]) = p.as_slice() else { continue };
@@ -135,12 +162,41 @@ mod tests {
     }
 
     #[test]
+    fn saves_only_changes() {
+        let path = std::env::temp_dir().join(format!("antwire-hosts-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut h = Hosts::default();
+        let saved = |h: &mut Hosts, t| {
+            h.save(&path, t).unwrap();
+            std::fs::remove_file(&path).is_ok()
+        };
+        assert!(!saved(&mut h, 100));
+        h.remember([1; 32], addr(1), 100);
+        assert!(saved(&mut h, 100));
+        // Answering again soon at the same address, the same cursor.
+        h.remember([1; 32], addr(1), 160);
+        h.set_cursor(&[1; 32], 0);
+        h.prune(160);
+        assert!(!saved(&mut h, 160));
+        h.set_cursor(&[1; 32], 5);
+        assert!(saved(&mut h, 170));
+        h.remember([1; 32], addr(2), 180);
+        assert!(saved(&mut h, 180));
+        // Answers every minute are saved once an hour.
+        h.remember([1; 32], addr(2), 240);
+        assert!(!saved(&mut h, 240));
+        assert!(saved(&mut h, 180 + RESAVE));
+        h.prune(180 + RESAVE + HOST_HOLD);
+        assert!(saved(&mut h, 180 + RESAVE + HOST_HOLD));
+    }
+
+    #[test]
     fn survives_a_save_and_load() {
         let path = std::env::temp_dir().join(format!("antwire-hosts-{}", std::process::id()));
         let mut h = Hosts::default();
         h.remember([7; 32], "[2001:db8::1]:11011".parse().unwrap(), 50);
         h.set_cursor(&[7; 32], 1234);
-        h.save(&path).unwrap();
+        h.save(&path, 50).unwrap();
         std::fs::write(&path, std::fs::read_to_string(&path).unwrap() + "garbage line\n").unwrap();
         let mut back = Hosts::default();
         back.load(&path, 60);

@@ -337,7 +337,9 @@ spreads like any other so nobody keeps offering a node that left.
   valid, it has not expired and `issued` is at most 10 minutes in the future.
 * A newer record for the same key replaces the old one.
 * Each node keeps at most 1000 records and drops the oldest first. Records
-  and name owners are saved in `ants.cache`.
+  and name owners are saved in `ants.cache` at the end of a round when
+  something changed, at most once an hour when only times did.
+* A record already held, byte for byte, is not checked again.
 * A record with addresses is shared only after confirming it. It is
   confirmed when it comes from the node itself during a handshake and we
   dialled one of its addresses or it connected from the IP of one of them.
@@ -349,9 +351,13 @@ spreads like any other so nobody keeps offering a node that left.
 by arrival, already encoded. PeersRequest carries the cursor of the last
 Peers the asker got from that router. Peers carries only what arrived after
 it, a new cursor and a `more` flag when the answer continues in the next
-frame. The cursor is opaque to the asker: an unknown or too old one, for
-example after the router restarted, gets the full set. Answering is a copy
-of a slice of the log, nothing is encoded or signed again.
+frame. The cursor is opaque to the asker: an unknown one gets the full set.
+The log keeps its place across restarts. `ants.cache` saves the epoch, the
+last sequence number and the place of each record, and after a restart the
+sequence goes on from far past the saved one so the changes lost since the
+last save are never skipped. A cursor past the last change, from a log that
+was lost, gets the full set like an unknown one. Answering is a copy of a
+slice of the log, nothing is encoded or signed again.
 
 **Users** gossip over their links, never with a new connection:
 

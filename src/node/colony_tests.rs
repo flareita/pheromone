@@ -232,6 +232,28 @@ fn a_new_public_node_is_visible_after_one_round() {
     assert!(names.contains(&"xenia".to_string()), "{names:?}");
 }
 
+/// A record that came through a third node, so unconfirmed, is confirmed
+/// when its owner announces it again in a session of its own. The record is
+/// held already: no signature is checked, the confirmation still counts.
+#[test]
+fn a_held_record_is_confirmed_by_its_owner() {
+    let (hub, _h) = node("square", Mode::Direct, None);
+    let (owner, _o) = node("owner", Mode::Direct, Some(hub.port()));
+    let (learner, _l) = node("learner", Mode::Direct, Some(hub.port()));
+    owner.tick();
+    hub.tick();
+    let key = owner.me_key();
+    let held = |n: &Node| n.ants.lock().unwrap().get(&key).map(|e| (e.bytes.clone(), e.verified));
+    assert!(held(&hub).is_some_and(|(_, v)| v > 0), "the hub confirmed the owner");
+    learner.gossip_with(SocketAddr::from(([127, 0, 0, 1], hub.port())), None).unwrap();
+    let (bytes, verified) = held(&learner).expect("the hub shares the owner");
+    assert_eq!(verified, 0, "heard from a third node");
+    learner.gossip_with(SocketAddr::from(([127, 0, 0, 1], owner.port())), Some(key)).unwrap();
+    let (again, verified) = held(&learner).unwrap();
+    assert_eq!(again, bytes, "the same record, already held");
+    assert!(verified > 0, "confirmed by its owner");
+}
+
 #[test]
 fn a_node_off_for_days_finds_the_colony_without_seeds() {
     let (hub, _h) = node("plaza", Mode::Direct, None);

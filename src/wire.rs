@@ -421,8 +421,12 @@ impl<W: Write> Sender<W> {
         }
         let len = ((plain.len() + TAG) as u32).to_be_bytes();
         let ct = self.cipher.seal(&len, plain)?;
-        self.w.write_all(&len)?;
-        self.w.write_all(&ct)?;
+        // One write: with Nagle off, two would send the length alone in a
+        // packet of its own.
+        let mut out = Vec::with_capacity(len.len() + ct.len());
+        out.extend_from_slice(&len);
+        out.extend_from_slice(&ct);
+        self.w.write_all(&out)?;
         self.w.flush()?;
         Ok(())
     }
@@ -709,6 +713,34 @@ mod tests {
             bad.recv_raw().unwrap();
         }
         assert!(bad.recv_raw().is_err());
+    }
+
+    /// A writer that keeps each write apart.
+    #[derive(Default)]
+    struct Writes(Vec<Vec<u8>>);
+
+    impl Write for Writes {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.push(b.to_vec());
+            Ok(b.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_frame_is_one_write() {
+        let key = [5u8; 32];
+        let mut tx = Sender::new(Writes::default(), Cipher::new(Kind::Aes256Gcm, &key));
+        tx.send(&Msg::Ping).unwrap();
+        tx.send_raw(&vec![7; MAX_PLAIN]).unwrap();
+        assert_eq!(tx.w.0.len(), 2);
+        let all = tx.w.0.concat();
+        let mut rx = Receiver::new(&all[..], Cipher::new(Kind::Aes256Gcm, &key));
+        assert_eq!(rx.recv().unwrap(), Frame::Msg(Msg::Ping));
+        assert_eq!(rx.recv_raw().unwrap(), vec![7; MAX_PLAIN]);
     }
 
     #[test]

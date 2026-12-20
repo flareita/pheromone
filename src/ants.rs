@@ -19,6 +19,13 @@ pub const ONLINE: u64 = 20 * 60;
 /// the low ones. A new epoch, after a restart, tells askers to start over.
 const SEQ_BITS: u32 = 40;
 const SEQ_MASK: u64 = (1 << SEQ_BITS) - 1;
+/// How far the sequence jumps when a saved table is loaded. Cursors handed
+/// out between the last save and the stop stay below it: far more than
+/// the changes of the minute between two saves.
+const SEQ_GAP: u64 = 1 << 24;
+/// When only times changed, such as the last confirmation of a node or
+/// announcement of a name, the table is saved at most this often.
+const RESAVE: u64 = 3600;
 
 pub struct Entry {
     pub rec: Record,
@@ -63,17 +70,38 @@ pub struct Ants {
     epoch: u64,
     /// The last sequence number given to an entry.
     seq: u64,
+    /// Something changed that must be saved at the next chance.
+    dirty: bool,
+    /// Only times changed since the last save: saved after `RESAVE`.
+    touched: bool,
+    /// When the table was last saved or loaded.
+    saved_at: u64,
 }
 
 impl Ants {
     pub fn new(me: [u8; 32], net: &str) -> Ants {
-        let epoch = rand::random::<u64>() >> (SEQ_BITS + 1) | 1;
-        Ants { me, net: net.into(), entries: HashMap::new(), names: HashMap::new(), epoch, seq: 0 }
+        Ants {
+            me,
+            net: net.into(),
+            entries: HashMap::new(),
+            names: HashMap::new(),
+            epoch: new_epoch(),
+            seq: 0,
+            dirty: false,
+            touched: false,
+            saved_at: 0,
+        }
     }
 
     fn next_seq(&mut self) -> u64 {
         self.seq += 1;
         self.seq
+    }
+
+    /// The entry holding exactly these record bytes. It needs no check
+    /// again: decoding verifies a signature, the costly part.
+    pub fn holding(&self, bytes: &[u8]) -> Option<&Entry> {
+        self.entries.get(&crate::record::key_of(bytes)?).filter(|e| e.bytes == bytes)
     }
 
     /// Adds a record. Errors explain why it was refused.
@@ -98,12 +126,20 @@ impl Ants {
             _ => {}
         }
         // A node that changed name frees the old one.
+        let before = self.names.len();
         self.names.retain(|n, (k, _)| *k != key || *n == rec.name);
-        self.names.insert(rec.name.clone(), (key, now));
+        let old = self.names.insert(rec.name.clone(), (key, now));
+        if before != self.names.len() || old.is_none_or(|(k, _)| k != key) {
+            self.dirty = true;
+        }
+        self.touched = true;
 
+        if self.entries.get(&key).is_some_and(|e| rec.issued <= e.rec.issued) {
+            return Ok(Added::Old);
+        }
+        self.dirty = true;
         let seq = self.next_seq();
         let added = match self.entries.get_mut(&key) {
-            Some(e) if rec.issued <= e.rec.issued => return Ok(Added::Old),
             Some(e) => {
                 e.rec = rec;
                 e.bytes = bytes.to_vec();
@@ -125,14 +161,16 @@ impl Ants {
     }
 
     pub fn verify(&mut self, key: &[u8; 32], now: u64) {
-        let seq = self.next_seq();
-        if let Some(e) = self.entries.get_mut(key) {
-            // Shareable from now on: askers past its old place must get it.
-            if !e.shareable() {
-                e.seq = seq;
-            }
-            e.verified = now;
+        let Some(e) = self.entries.get(key) else { return };
+        // Shareable from now on: askers past its old place must get it.
+        let seq = if e.shareable() { e.seq } else { self.next_seq() };
+        let e = self.entries.get_mut(key).expect("checked above");
+        if e.verified == 0 {
+            self.dirty = true;
         }
+        self.touched = true;
+        e.seq = seq;
+        e.verified = now;
     }
 
     pub fn get(&self, key: &[u8; 32]) -> Option<&Entry> {
@@ -158,7 +196,11 @@ impl Ants {
     /// many as fit in one Peers message. An unknown cursor, such as 0 or
     /// one from before a restart, gets everything.
     pub fn since(&self, cursor: u64, now: u64) -> Batch {
-        let from = if cursor >> SEQ_BITS == self.epoch { cursor & SEQ_MASK } else { 0 };
+        // A cursor past our last change comes from a table we lost.
+        let from = match cursor & SEQ_MASK {
+            s if cursor >> SEQ_BITS == self.epoch && s <= self.seq => s,
+            _ => 0,
+        };
         let mut v: Vec<&Entry> =
             self.entries.values().filter(|e| e.seq > from && e.shareable() && e.rec.fresh(now)).collect();
         v.sort_by_key(|e| e.seq);
@@ -204,18 +246,18 @@ impl Ants {
         })
     }
 
-    /// Random fresh nodes with a direct address, optionally only confirmed ones.
+    /// Random fresh nodes with a direct address, optionally only confirmed
+    /// ones. Only the chosen records are copied: a router's can be large.
     pub fn sample_direct(&self, n: usize, verified_only: bool, now: u64) -> Vec<Record> {
-        let mut v: Vec<_> = self
+        let candidates = self
             .entries
             .values()
             .filter(|e| e.rec.fresh(now) && e.rec.direct().next().is_some())
-            .filter(|e| !verified_only || e.verified > 0)
+            .filter(|e| !verified_only || e.verified > 0);
+        rand::seq::IteratorRandom::sample(candidates, &mut rand::rng(), n)
+            .into_iter()
             .map(|e| e.rec.clone())
-            .collect();
-        rand::seq::SliceRandom::shuffle(&mut v[..], &mut rand::rng());
-        v.truncate(n);
-        v
+            .collect()
     }
 
     pub fn list(&self, now: u64) -> Vec<&Entry> {
@@ -225,14 +267,25 @@ impl Ants {
     }
 
     pub fn prune(&mut self, now: u64) {
+        let before = (self.entries.len(), self.names.len());
         self.entries.retain(|_, e| e.rec.fresh(now));
         self.names.retain(|_, (_, seen)| now.saturating_sub(*seen) < NAME_HOLD);
+        if before != (self.entries.len(), self.names.len()) {
+            self.dirty = true;
+        }
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
-        let mut out = String::new();
+    /// Saves the table when something changed since the last save, or
+    /// only times did and the last save is `RESAVE` old. The epoch and the
+    /// place of each record go with it so the cursors we gave out still
+    /// hold after a restart.
+    pub fn save(&mut self, path: &Path, now: u64) -> Result<()> {
+        if !self.dirty && !(self.touched && now >= self.saved_at + RESAVE) {
+            return Ok(());
+        }
+        let mut out = format!("e {} {}\n", self.epoch, self.seq);
         for e in self.entries.values() {
-            out += &format!("r {} {}\n", hex(&e.bytes), e.verified);
+            out += &format!("r {} {} {}\n", hex(&e.bytes), e.verified, e.seq);
         }
         for (n, (k, seen)) in &self.names {
             out += &format!("n {n} {} {seen}\n", hex(k));
@@ -240,35 +293,74 @@ impl Ants {
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, out)?;
         std::fs::rename(tmp, path)?;
+        (self.dirty, self.touched, self.saved_at) = (false, false, now);
         Ok(())
     }
 
-    /// Loads a saved colony. Bad lines are skipped.
+    /// Loads a saved colony. Bad lines are skipped. A file that keeps the
+    /// epoch keeps the cursors: the sequence goes on past `SEQ_GAP`, so the
+    /// changes made after the last save, now lost, are never skipped. A file
+    /// from before 1.2 holds no epoch and askers start over.
     pub fn load(&mut self, path: &Path, now: u64) {
         let Ok(text) = std::fs::read_to_string(path) else { return };
+        self.saved_at = now;
+        let mut kept: Option<(u64, u64)> = None;
+        let mut placed = Vec::new();
         for line in text.lines() {
             let p: Vec<&str> = line.split(' ').collect();
             match p.as_slice() {
+                ["e", epoch, seq] => {
+                    if let (Ok(e), Ok(s)) = (epoch.parse::<u64>(), seq.parse::<u64>())
+                        && e != 0
+                        && e >> (64 - SEQ_BITS) == 0
+                    {
+                        kept = Some((e, s & SEQ_MASK));
+                    }
+                }
                 ["n", name, key, seen] => {
                     if let (Some(k), Ok(s)) = (unhex::<32>(key), seen.parse()) {
                         self.names.insert(name.to_string(), (k, s));
                     }
                 }
-                ["r", bytes, verified] => {
+                ["r", bytes, verified, rest @ ..] if rest.len() <= 1 => {
                     let Some(b) = hexbytes(bytes) else { continue };
                     // Restore without touching the name table loaded above.
                     if let Ok(rec) = Record::decode(&b, &self.net)
                         && rec.fresh(now)
                     {
                         let v = verified.parse().unwrap_or(0);
+                        let saved = rest.first().and_then(|s| s.parse::<u64>().ok());
                         let seq = self.next_seq();
-                        self.entries.insert(*rec.key.as_bytes(), Entry { rec, bytes: b, verified: v, seq });
+                        let key = *rec.key.as_bytes();
+                        self.entries.insert(key, Entry { rec, bytes: b, verified: v, seq });
+                        placed.push((key, saved));
                     }
                 }
                 _ => {}
             }
         }
+        let Some((epoch, seq)) = kept else { return };
+        let places = placed.iter().map(|(k, s)| s.filter(|s| *s <= seq).map(|s| (*k, s)));
+        let Some(places) = places.collect::<Option<Vec<_>>>() else {
+            return;
+        };
+        // Near the end of the sequence a new epoch starts, once.
+        if seq + 2 * SEQ_GAP > SEQ_MASK {
+            return;
+        }
+        for (k, s) in places {
+            if let Some(e) = self.entries.get_mut(&k) {
+                e.seq = s;
+            }
+        }
+        self.epoch = epoch;
+        self.seq = seq + SEQ_GAP;
     }
+}
+
+/// A random epoch: nonzero and below the bits a cursor keeps for it.
+fn new_epoch() -> u64 {
+    rand::random::<u64>() >> (SEQ_BITS + 1) | 1
 }
 
 fn hexbytes(s: &str) -> Option<Vec<u8>> {
@@ -419,6 +511,160 @@ mod tests {
         assert_eq!(mine.add(&a, 1000).unwrap(), Added::Mine);
     }
 
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("antwire-ants-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn samples_copy_only_what_they_return() {
+        let mut ants = Ants::new([0; 32], NET);
+        for i in 0..6u8 {
+            let (id, r) = make(20 + i, &format!("router{i}"), direct(), 1000);
+            ants.add(&r, 1000).unwrap();
+            if i < 2 {
+                ants.verify(id.public().as_bytes(), 1000);
+            }
+        }
+        let (_, u) = make(30, "user", vec![Endpoint::Via([9; 32])], 1000);
+        ants.add(&u, 1000).unwrap();
+        let some = ants.sample_direct(3, false, 1000);
+        assert_eq!(some.len(), 3);
+        let keys: HashSet<_> = some.iter().map(|r| *r.key.as_bytes()).collect();
+        assert_eq!(keys.len(), 3, "no node twice");
+        assert!(some.iter().all(|r| r.direct().next().is_some()), "users have no address");
+        assert_eq!(ants.sample_direct(10, false, 1000).len(), 6);
+        let confirmed = ants.sample_direct(10, true, 1000);
+        assert_eq!(confirmed.len(), 2);
+        assert!(confirmed.iter().all(|r| ants.get(r.key.as_bytes()).unwrap().verified > 0));
+        assert!(ants.sample_direct(3, false, 1000 + 7200).is_empty(), "expired");
+    }
+
+    #[test]
+    fn holding_finds_the_same_bytes_only() {
+        let mut ants = Ants::new([0; 32], NET);
+        let (_, a1) = make(1, "flare", direct(), 1000);
+        let (_, a2) = make(1, "flare", direct(), 2000);
+        assert!(ants.holding(&a1).is_none());
+        ants.add(&a1, 1000).unwrap();
+        assert_eq!(ants.holding(&a1).unwrap().bytes, a1);
+        assert!(ants.holding(&a2).is_none(), "a newer record of the same node");
+        assert!(ants.holding(&a1[..100]).is_none(), "too short for a key");
+        let mut bad = a1.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(ants.holding(&bad).is_none(), "another signature");
+    }
+
+    #[test]
+    fn saves_only_changes() {
+        let dir = temp("dirty");
+        let path = dir.join("ants.cache");
+        let mut ants = Ants::new([0; 32], NET);
+        let saved = |ants: &mut Ants, t| {
+            ants.save(&path, t).unwrap();
+            std::fs::remove_file(&path).is_ok()
+        };
+        assert!(!saved(&mut ants, 1000), "nothing to save");
+        let (id, a) = make(1, "flare", direct(), 1000);
+        ants.add(&a, 1000).unwrap();
+        assert!(saved(&mut ants, 1000));
+        // The same record again and an empty prune change only times.
+        ants.add(&a, 1010).unwrap();
+        ants.prune(1010);
+        assert!(!saved(&mut ants, 1010));
+        // A first confirmation is a change.
+        ants.verify(id.public().as_bytes(), 1020);
+        assert!(saved(&mut ants, 1020));
+        // Confirmations every minute are saved once an hour.
+        for m in 1..60 {
+            ants.verify(id.public().as_bytes(), 1020 + 60 * m);
+            assert!(!saved(&mut ants, 1020 + 60 * m), "minute {m}");
+        }
+        ants.verify(id.public().as_bytes(), 1020 + RESAVE);
+        assert!(saved(&mut ants, 1020 + RESAVE));
+        assert!(!saved(&mut ants, 1020 + 2 * RESAVE), "nothing touched since");
+        // A newer record and an expiry are changes.
+        let (_, a2) = make(1, "flare", direct(), 2000);
+        ants.add(&a2, 2000).unwrap();
+        assert!(saved(&mut ants, 2000));
+        ants.prune(2000 + 7200);
+        assert!(saved(&mut ants, 2000 + 7200));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cursors_survive_a_restart() {
+        let dir = temp("epoch");
+        let path = dir.join("ants.cache");
+        let mut ants = Ants::new([0; 32], NET);
+        for i in 0..5u8 {
+            let (_, u) = make(10 + i, &format!("user{i}"), vec![Endpoint::Via([9; 32])], 1000);
+            ants.add(&u, 1000).unwrap();
+        }
+        let cursor = ants.since(0, 1000).cursor;
+        ants.save(&path, 1000).unwrap();
+        // A change after the save, lost with the stop: the asker that got
+        // it has a cursor past the saved sequence.
+        let (_, lost) = make(20, "lost", vec![Endpoint::Via([9; 32])], 1000);
+        ants.add(&lost, 1000).unwrap();
+        let late = ants.since(cursor, 1000);
+        assert_eq!(late.records, vec![lost]);
+
+        let mut back = Ants::new([0; 32], NET);
+        back.load(&path, 1100);
+        assert_eq!(back.list(1100).len(), 5);
+        assert!(back.since(cursor, 1100).records.is_empty(), "the asker has them all");
+        assert!(back.since(late.cursor, 1100).records.is_empty());
+        let (_, u) = make(21, "after", vec![Endpoint::Via([9; 32])], 1100);
+        back.add(&u, 1100).unwrap();
+        assert_eq!(back.since(cursor, 1100).records, vec![u.clone()]);
+        assert_eq!(back.since(late.cursor, 1100).records, vec![u], "nothing skipped");
+        // A cursor past our last change comes from a lost table: all of it.
+        let ahead = back.since(0, 1100).cursor + SEQ_GAP;
+        assert_eq!(back.since(ahead, 1100).records.len(), 6);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_and_odd_caches_start_a_new_epoch() {
+        let dir = temp("old");
+        let path = dir.join("ants.cache");
+        let (_, u) = make(10, "user", vec![Endpoint::Via([9; 32])], 1000);
+        let mut ants = Ants::new([0; 32], NET);
+        ants.add(&u, 1000).unwrap();
+        let cursor = ants.since(0, 1000).cursor;
+        ants.save(&path, 1000).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let reload = |text: String| {
+            std::fs::write(&path, text).unwrap();
+            let mut back = Ants::new([0; 32], NET);
+            back.load(&path, 1000);
+            assert_eq!(back.list(1000).len(), 1, "the records load all the same");
+            back.since(cursor, 1000).records.len()
+        };
+        assert_eq!(reload(saved.clone()), 0);
+        // Before 1.2: no epoch and no place for the records.
+        let old: String = saved
+            .lines()
+            .filter(|l| !l.starts_with("e "))
+            .map(|l| match l.strip_prefix("r ") {
+                Some(r) => format!("r {}\n", r.rsplit_once(' ').unwrap().0),
+                None => format!("{l}\n"),
+            })
+            .collect();
+        assert_eq!(reload(old), 1);
+        // A record placed after the saved sequence.
+        let (epoch_line, rest) = saved.split_once('\n').unwrap();
+        let low = epoch_line.rsplit_once(' ').unwrap().0.to_string() + " 0";
+        assert_eq!(reload(format!("{low}\n{rest}")), 1);
+        // A sequence near its end.
+        let end = epoch_line.rsplit_once(' ').unwrap().0.to_string() + &format!(" {}", SEQ_MASK - SEQ_GAP);
+        assert_eq!(reload(format!("{end}\n{rest}")), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn save_and_load() {
         let dir = std::env::temp_dir().join(format!("antwire-ants-{}", std::process::id()));
@@ -428,7 +674,7 @@ mod tests {
         let (id, a) = make(1, "flare", direct(), 1000);
         ants.add(&a, 1000).unwrap();
         ants.verify(id.public().as_bytes(), 1100);
-        ants.save(&path).unwrap();
+        ants.save(&path, 1100).unwrap();
         let mut back = Ants::new([0; 32], NET);
         back.load(&path, 1200);
         assert_eq!(back.by_name("flare").unwrap().verified, 1100);

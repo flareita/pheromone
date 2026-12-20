@@ -169,6 +169,14 @@ impl Record {
     }
 }
 
+/// The key a record's bytes claim, without checking anything: what to look
+/// the record up by before paying for its signature.
+pub fn key_of(bytes: &[u8]) -> Option<[u8; 32]> {
+    use crate::identity::{ED_PUB_LEN, PQ_PUB_LEN};
+    use sha2::Digest;
+    Some(sha2::Sha256::digest(bytes.get(..ED_PUB_LEN + PQ_PUB_LEN)?).into())
+}
+
 fn signed(net: &str, body: &[u8]) -> Vec<u8> {
     let mut data = crate::handshake::label(net, "record ");
     data.extend_from_slice(body);
