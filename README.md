@@ -71,7 +71,7 @@ fn main() -> anyhow::Result<()> {
 * **Names.** A name is a label, not unique. A node is shown as
   `name@digits`, such as `flare@3f9a1`, the digits being the start of its
   fingerprint: `Node::handle`, `Node::display` and `Ant::handle` give it.
-  The key is what tells two nodes apart, and its proof of work makes a key
+  The key is what tells two nodes apart. Its proof of work makes a key
   with chosen digits expensive. `Node::set_name` changes the name of a
   running node.
 * **Routers and users.** A node reachable from the internet becomes a

@@ -53,12 +53,12 @@ Ed25519 public key, the ML-DSA public key and the nonce, 1992 bytes.
 ### Proof of work
 
 A key must end with `key_bits` zero bits, 24 by default and the same for
-every node of a network. The nonce is the smallest that gives them, so the
+every node of a network. The nonce is the smallest that gives them. The
 same seeds give the same key on any computer. Finding it takes about
 2^24 hashes, a few seconds of one core, once per identity. A handshake or
 a record with a key that lacks the bits is refused.
 
-The bits are at the end of the key, outside the node ID, so the fingerprint
+The bits are at the end of the key, outside the node ID. The fingerprint
 stays random. They make a key with a chosen start expensive: the 5 digits
 shown after a name (see Names) cost about 2^20 identities, 2^44 hashes.
 They also make thousands of identities for one colony expensive.
@@ -337,12 +337,12 @@ An endpoint is a type byte, a length byte and its data:
 | 6 | 18 | 16 bytes IPv6, u16 port | a router's IPv6 address |
 | 1 | 32 | 32 bytes key | a router this node is linked to (`via`) |
 
-An endpoint of another type is skipped and the record kept, so a later
+An endpoint of another type is skipped and the record kept. A later
 version can add types.
 
 An extension is a `u16` type, a `u16` length and its data. None is defined
 in 2.0. A node keeps the extensions of a record with the record and skips
-the types it does not know. The signature covers them, so they travel
+the types it does not know. The signature covers them and they travel
 unchanged. A later version adds what it needs here without breaking 2.0
 nodes.
 
@@ -487,7 +487,7 @@ minutes.
 ### Colony
 
 A colony holds `max_ants` active nodes, 1000 by default. A node is active
-while it is online (see Presence), or when it is a user that names this
+while it is online (see Presence) or when it is a user that names this
 router in its `via` endpoints. Records of nodes that left do not count.
 
 * Past `max_ants` a new record takes the place of a record of a node that
@@ -497,7 +497,7 @@ router in its `via` endpoints. Records of nodes that left do not count.
   full`. The node keeps trying. A seat frees up in seconds when a node
   quits, in a few minutes when a user drops and in up to 20 minutes when a
   router drops.
-* Each router counts what it knows, so for a few minutes the limit is soft
+* Each router counts what it knows. For a few minutes the limit is soft
   by a few nodes.
 
 ### Opening a session by name
