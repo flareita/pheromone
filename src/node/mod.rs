@@ -705,7 +705,10 @@ impl Node {
             .endpoints
             .iter()
             .filter_map(|e| match e {
-                Endpoint::Via(k) => self.ants.lock().unwrap().get(k).map(|e| e.rec.name.clone()),
+                Endpoint::Via(k) => {
+                    let ants = self.ants.lock().unwrap();
+                    ants.get(k).map(|e| ants.handle(&e.rec.name, k, now()))
+                }
                 Endpoint::Direct(_) => None,
             })
             .collect();
