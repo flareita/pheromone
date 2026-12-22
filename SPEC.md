@@ -413,6 +413,13 @@ to open its port:
   never elsewhere, completes a handshake with the same key and answers
   ProbeResult. Probes run again every 30 minutes or when the seen address
   changes.
+* A handshake it starts that comes back to itself (see Copies of one
+  identity) passes the probe for that address when the address is public
+  and the port is the one others reach it at. The first router of a
+  colony, whose only seed names itself, has nobody else to probe it. A
+  probe by another node that failed in the last 30 minutes wins, because
+  it saw the way in from outside. Loopback and private addresses never
+  count.
 
 A node that passes the probe in a family is a router and publishes that
 address. A node that fails it in both families says so in its log. It

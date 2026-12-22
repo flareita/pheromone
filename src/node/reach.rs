@@ -33,6 +33,35 @@ impl Node {
                 .any(|r| r.observed.is_some() && (r.ok.is_none() || t.saturating_sub(r.at) > PROBE_EVERY))
     }
 
+    /// A handshake we started came back to us at `addr`, as when a seed
+    /// names this very node. A public address and the port we are reached
+    /// at count as a probe that passed: a lone router with itself as seed
+    /// has nobody else to probe it. A probe by another node that failed in
+    /// the last `PROBE_EVERY` wins, since it saw the way in from outside.
+    pub(super) fn reached_itself(&self, addr: SocketAddr) {
+        let ip = addr.ip();
+        // A seed such as localhost names this machine, not the way in from
+        // the internet. Test colonies live on loopback, so there it counts.
+        let loopback = ip.is_loopback() && !cfg!(test);
+        if self.cfg.mode == Mode::Nat || is_private(&ip) || loopback || addr.port() != self.public_port(&ip) {
+            return;
+        }
+        let t = now();
+        let mut me = self.me.lock().unwrap();
+        let r = &mut me.reach[family(&ip)];
+        let refused = r.observed == Some(ip) && r.ok == Some(false) && t.saturating_sub(r.at) <= PROBE_EVERY;
+        if refused {
+            return;
+        }
+        let new = r.observed != Some(ip) || r.ok != Some(true);
+        *r = Probe { observed: Some(ip), ok: Some(true), at: t };
+        drop(me);
+        if new {
+            let fam = if ip.is_ipv6() { "IPv6" } else { "IPv4" };
+            self.log(&format!("{fam} reachability: true (this node answered at its own address)"));
+        }
+    }
+
     /// A node with a public address on its interface learns it from the
     /// connections it accepts. Only trusted without a probe in direct mode.
     pub(super) fn saw_local(&self, ip: IpAddr) {

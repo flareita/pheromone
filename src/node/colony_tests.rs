@@ -271,6 +271,88 @@ fn a_node_that_dials_itself_sees_no_copy() {
     assert!(!n.identity_conflict(), "{}", n.status());
 }
 
+/// The first router of a colony whose only seed is its own address: a
+/// server that names itself in its seeds. Nobody else can probe it, yet it
+/// must become a router that the others see online.
+fn the_only_router_with_itself_as_seed_is_online(mode: Mode, name: &str) {
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let dir = std::env::temp_dir().join(format!("pheromone-colony-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Settings::new(NET, name);
+    s.port = port;
+    s.country = "IT".into();
+    s.mode = mode;
+    s.upnp = false;
+    s.seeds = vec![format!("127.0.0.1:{port}")];
+    let id = Identity::load_or_create(&dir.join("identity.key")).unwrap();
+    let (lonely, _l) = Node::start(s, id, dir, false).unwrap();
+    assert_eq!(lonely.port(), port);
+
+    lonely.tick();
+    assert!(!lonely.identity_conflict(), "{}", lonely.status());
+    assert!(lonely.is_router(), "{}", lonely.status());
+    assert_eq!(lonely.reach(), Reach::Direct, "{}", lonely.status());
+    assert!(lonely.status().starts_with("a router, reachable directly"), "{}", lonely.status());
+    // Later rounds do not dial it again and it stays a router.
+    lonely.tick();
+    assert!(lonely.is_router(), "{}", lonely.status());
+
+    // A user who knows only this seed finds it online and links to it.
+    let (user, _u) = node(&format!("{name}-u"), Mode::Nat, Some(port));
+    for _ in 0..3 {
+        user.tick();
+        lonely.tick();
+    }
+    let seen = user.colony().into_iter().find(|a| a.name == name);
+    assert!(seen.as_ref().is_some_and(|a| a.online), "{seen:?}");
+    assert!(user.status().starts_with(&format!("behind NAT, reachable through {name}")), "{}", user.status());
+    assert!(lonely.linked() >= 1, "{}", lonely.status());
+}
+
+#[test]
+fn the_only_router_in_auto_mode_with_itself_as_seed_is_online() {
+    the_only_router_with_itself_as_seed_is_online(Mode::Auto, "lonely");
+}
+
+/// A server in direct mode, as `vps-install.sh` writes it.
+#[test]
+fn the_only_router_in_direct_mode_with_itself_as_seed_is_online() {
+    the_only_router_with_itself_as_seed_is_online(Mode::Direct, "lonely-d");
+}
+
+#[test]
+fn dialling_itself_proves_nothing_on_another_port_or_privately() {
+    let (n, _n) = node("mirror2", Mode::Auto, None);
+    // Another port is not the one others come in on.
+    n.reached_itself(SocketAddr::new([203, 0, 113, 7].into(), n.port().wrapping_add(1)));
+    // A private address is not on the internet.
+    n.reached_itself(SocketAddr::new([192, 168, 1, 7].into(), n.port()));
+    assert!(!n.is_router());
+    n.reached_itself(SocketAddr::new([203, 0, 113, 7].into(), n.port()));
+    assert!(n.is_router());
+}
+
+#[test]
+fn a_failed_probe_from_outside_wins_over_dialling_itself() {
+    let (n, _n) = node("walled", Mode::Auto, None);
+    let public: IpAddr = [203, 0, 113, 8].into();
+    n.me.lock().unwrap().reach[0] = Probe { observed: Some(public), ok: Some(false), at: now() };
+    n.reached_itself(SocketAddr::new(public, n.port()));
+    assert!(!n.is_router());
+    // Once that probe is old, reaching itself counts again.
+    n.me.lock().unwrap().reach[0].at = now() - PROBE_EVERY - 1;
+    n.reached_itself(SocketAddr::new(public, n.port()));
+    assert!(n.is_router());
+}
+
+#[test]
+fn a_nat_node_learns_nothing_from_dialling_itself() {
+    let (n, _n) = node("hidden", Mode::Nat, None);
+    n.reached_itself(SocketAddr::new([203, 0, 113, 9].into(), n.port()));
+    assert!(!n.is_router());
+}
+
 /// A second folder holding the identity and name claim of `of`.
 fn copy_of(of: &Node, name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("pheromone-colony-{}-{name}", std::process::id()));

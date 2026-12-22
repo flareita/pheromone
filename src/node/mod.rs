@@ -625,6 +625,7 @@ impl Node {
             && e.is::<DialledItself>()
         {
             self.own_addrs.lock().unwrap().insert(a);
+            self.reached_itself(a);
         }
         let conn = done?;
         s.set_read_timeout(None)?;
@@ -645,6 +646,8 @@ impl Node {
             bail!("{addr} is not a local address and this node talks only to local ones");
         }
         if self.own_addrs.lock().unwrap().contains(&addr) {
+            // Still our own address: keeps the probe it stands for fresh.
+            self.reached_itself(addr);
             return Err(DialledItself.into());
         }
         self.hs_out(dial(addr, None, DIAL_TIMEOUT)?, key)
