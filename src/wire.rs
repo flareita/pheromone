@@ -199,12 +199,9 @@ pub enum Frame {
     /// A protocol type this version does not know: skipped, so newer
     /// nodes can add some.
     Unknown(u8),
-    /// `token` is 0, or the one from a Call when answering it. `cols` and
-    /// `rows` are what 1.0 sent for room visits, and nothing reads them.
+    /// `token` is 0, or the one from a Call when answering it.
     Open {
         kind: SessionKind,
-        cols: u16,
-        rows: u16,
         token: u64,
     },
     /// Records that arrived after `cursor`, from the last Peers of the
@@ -305,9 +302,7 @@ impl Encode for Frame {
         match self {
             Frame::Msg(m) => return m.encode(),
             Frame::Unknown(t) => b.u8(*t),
-            Frame::Open { kind, cols, rows, token } => {
-                b.u8(0x01).u8(kind.byte()).u16(*cols).u16(*rows).u64(*token)
-            }
+            Frame::Open { kind, token } => b.u8(0x01).u8(kind.byte()).u64(*token),
             Frame::PeersRequest(cursor) => b.u8(0x40).u64(*cursor),
             Frame::Peers { observed, cursor, more, records } => {
                 b.u8(0x41).str(observed).u64(*cursor).u8(*more as u8).u16(records.len() as u16);
@@ -339,12 +334,7 @@ impl Frame {
         let mut r = Rd(bytes);
         let t = r.u8()?;
         Ok(match t {
-            0x01 => Frame::Open {
-                kind: SessionKind::from_u8(r.u8()?)?,
-                cols: r.u16()?,
-                rows: r.u16()?,
-                token: r.u64()?,
-            },
+            0x01 => Frame::Open { kind: SessionKind::from_u8(r.u8()?)?, token: r.u64()? },
             0x40 => Frame::PeersRequest(r.u64()?),
             0x41 => {
                 let observed = r.str()?;
@@ -520,8 +510,8 @@ mod tests {
 
     fn all_messages() -> Vec<Frame> {
         let ctl = vec![
-            Frame::Open { kind: SessionKind::App(Service::new(2)), cols: 80, rows: 25, token: 0 },
-            Frame::Open { kind: SessionKind::Link, cols: 0, rows: 0, token: 42 },
+            Frame::Open { kind: SessionKind::App(Service::new(2)), token: 0 },
+            Frame::Open { kind: SessionKind::Link, token: 42 },
             Frame::Probe { port: 11 },
             Frame::ProbeResult { ok: true },
             Frame::Call {

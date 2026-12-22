@@ -100,7 +100,7 @@ impl Cipher {
         if self.counter == self.rekey_every {
             let hk = Hkdf::<Sha256>::from_prk(&self.key).expect("32-byte key");
             let mut next = [0u8; 32];
-            hk.expand(b"antwire v1 rekey", &mut next).expect("32 bytes");
+            hk.expand(b"pheromone v2 rekey", &mut next).expect("32 bytes");
             self.key = next;
             self.inner = Self::inner(self.kind, &next);
             self.counter = 0;

@@ -648,7 +648,7 @@ fn open_link(router: SocketAddr, i: usize, ciphers: &[Cipher]) -> Conn {
     let me = Me { net: NET, id: &id, name: "load", ciphers };
     let s = TcpStream::connect(router).unwrap();
     let mut c = handshake::initiate(s.try_clone().unwrap(), s, &me, |_| Ok(())).unwrap();
-    c.tx.send(&Frame::Open { kind: SessionKind::Link, cols: 0, rows: 0, token: 0 }).unwrap();
+    c.tx.send(&Frame::Open { kind: SessionKind::Link, token: 0 }).unwrap();
     c.tx.send(&Msg::Ping).unwrap();
     let Frame::Msg(Msg::Pong) = c.rx.recv().unwrap() else { panic!("no Pong") };
     c
@@ -709,7 +709,7 @@ fn a_gossip_session_cannot_last_for_ever() {
     let me = Me { net: NET, id: &id, name: "talker", ciphers: &Cipher::ALL };
     let s = TcpStream::connect(("127.0.0.1", hub.port())).unwrap();
     let mut c = handshake::initiate(s.try_clone().unwrap(), s, &me, |_| Ok(())).unwrap();
-    c.tx.send(&Frame::Open { kind: SessionKind::Gossip, cols: 0, rows: 0, token: 0 }).unwrap();
+    c.tx.send(&Frame::Open { kind: SessionKind::Gossip, token: 0 }).unwrap();
     let mut answered = 0;
     c.rx.get_ref().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     for _ in 0..MAX_GOSSIP_FRAMES + 10 {

@@ -133,7 +133,7 @@ impl Node {
     /// Tries to reach the asker at its own address only, never elsewhere.
     pub(super) fn probe_back(&self, addr: SocketAddr, key: [u8; 32]) -> bool {
         let Ok(mut c) = self.reach_addr(addr, Some(key)) else { return false };
-        let ok = c.tx.send(&Frame::Open { kind: SessionKind::Gossip, cols: 0, rows: 0, token: 0 }).is_ok();
+        let ok = c.tx.send(&Frame::Open { kind: SessionKind::Gossip, token: 0 }).is_ok();
         let _ = c.tx.send(&Msg::Close("probe".into()));
         ok
     }
@@ -142,7 +142,7 @@ impl Node {
     pub(super) fn gossip_with(&self, addr: SocketAddr, expect: Option<[u8; 32]>) -> Result<()> {
         let mut c = self.reach_addr(addr, expect)?;
         c.rx.get_ref().set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        c.tx.send(&Frame::Open { kind: SessionKind::Gossip, cols: 0, rows: 0, token: 0 })?;
+        c.tx.send(&Frame::Open { kind: SessionKind::Gossip, token: 0 })?;
         if let Some(r) = self.public_record() {
             c.tx.send(&Frame::Announce(r))?;
         }
@@ -189,7 +189,7 @@ impl Node {
     fn announce_to(&self, addr: SocketAddr, key: Option<[u8; 32]>, record: Vec<u8>) -> Result<()> {
         let mut c = self.reach_addr(addr, key)?;
         c.rx.get_ref().set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        c.tx.send(&Frame::Open { kind: SessionKind::Gossip, cols: 0, rows: 0, token: 0 })?;
+        c.tx.send(&Frame::Open { kind: SessionKind::Gossip, token: 0 })?;
         c.tx.send(&Frame::Announce(record))?;
         // Only the answer matters. The cursor we keep for this node asks
         // for the fewest records.

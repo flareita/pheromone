@@ -16,7 +16,7 @@ pub const PQ_SIG_LEN: usize = 3309;
 /// A hybrid signature: Ed25519 then ML-DSA-65.
 pub const SIG_LEN: usize = ED_SIG_LEN + PQ_SIG_LEN;
 /// Context string of every ML-DSA signature.
-const PQ_CONTEXT: &[u8] = b"antwire";
+const PQ_CONTEXT: &[u8] = b"pheromone";
 
 /// The public half of an identity. Everything that names a node uses `key`,
 /// the SHA-256 of both public keys.

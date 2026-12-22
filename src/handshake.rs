@@ -14,8 +14,8 @@ use std::sync::Mutex;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 const MAGIC: &[u8; 4] = b"AWIR";
-/// 1 was the drafts before 1.0, which cannot talk to this one.
-const VERSION: u8 = 2;
+/// 1 was the drafts before 1.0 and 2 was 1.x: neither talks to this one.
+const VERSION: u8 = 3;
 const EK_LEN: usize = 1184;
 const CT_LEN: usize = 1088;
 
@@ -29,10 +29,9 @@ pub struct Me<'a> {
 }
 
 /// The label that keeps networks apart: every key and signature of a
-/// network depends on its name. For the network `antwire` the labels are
-/// those of antwire 1.0, which keeps it compatible.
+/// network depends on its name.
 pub fn label(net: &str, what: &str) -> Vec<u8> {
-    format!("{net} v1 {what}").into_bytes()
+    format!("{net} v2 {what}").into_bytes()
 }
 
 /// The authenticated node at the other end.
@@ -234,8 +233,11 @@ fn header(rd: &mut Rd) -> Result<()> {
         bail!("not a pheromone node");
     }
     let v = rd.u8()?;
+    if v < VERSION {
+        bail!("the peer runs an older version of the protocol ({v}, this is {VERSION}) and must update");
+    }
     if v != VERSION {
-        bail!("unsupported protocol version {v}");
+        bail!("the peer runs a newer version of the protocol ({v}, this is {VERSION}): update this node");
     }
     Ok(())
 }
@@ -370,13 +372,12 @@ mod tests {
         assert_eq!(a.rx.recv().unwrap(), Msg::Close("ehi".into()).into());
     }
 
-    /// The labels of the network `antwire` are the strings antwire 1.0
-    /// used, so 1.0 nodes and pheromone nodes of that network talk.
+    /// Every network gets the same labels with its own name, version 2.
     #[test]
-    fn antwire_keeps_the_labels_of_1_0() {
-        assert_eq!(label("antwire", "i2r"), b"antwire v1 i2r");
-        assert_eq!(label("antwire", "r2i"), b"antwire v1 r2i");
-        assert_eq!(signed_data("antwire", b'r', &[7; 32])[..17], *b"antwire v1 auth r");
+    fn labels_carry_the_network_and_version_2() {
+        assert_eq!(label("antwire", "i2r"), b"antwire v2 i2r");
+        assert_eq!(label("echo-net", "r2i"), b"echo-net v2 r2i");
+        assert_eq!(signed_data("antwire", b'r', &[7; 32])[..17], *b"antwire v2 auth r");
     }
 
     /// Runs a handshake between two networks, or with a peer that claims

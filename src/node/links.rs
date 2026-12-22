@@ -79,7 +79,7 @@ impl Node {
     pub(super) fn link_to(&self, rec: &Record, addr: SocketAddr) -> Result<()> {
         let key = *rec.key.as_bytes();
         let mut c = self.reach_addr(addr, Some(key))?;
-        c.tx.send(&Frame::Open { kind: SessionKind::Link, cols: 0, rows: 0, token: 0 })?;
+        c.tx.send(&Frame::Open { kind: SessionKind::Link, token: 0 })?;
         c.tx.send(&Msg::Ping)?;
         c.rx.get_ref().set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         match c.rx.recv()? {

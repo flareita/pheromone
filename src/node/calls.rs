@@ -260,7 +260,7 @@ impl Node {
             .ok_or_else(|| anyhow!("unknown"))?;
         for (addr, key) in self.routers_of(&rec) {
             let Ok(mut c) = self.reach_addr(addr, Some(key)) else { continue };
-            c.tx.send(&Frame::Open { kind: SessionKind::Call, cols: 0, rows: 0, token: 0 })?;
+            c.tx.send(&Frame::Open { kind: SessionKind::Call, token: 0 })?;
             c.tx.send(&call)?;
             return wait_reply(&mut c, alive);
         }
@@ -400,7 +400,7 @@ impl Node {
             let a = addr.to_socket_addrs()?.next().ok_or_else(|| anyhow!("no address for {target}"))?;
             let mut c = self.reach_addr(a, None)?;
             self.confirm_first(&c.peer, confirm)?;
-            c.tx.send(&Frame::Open { kind, cols: 80, rows: 25, token: 0 })?;
+            c.tx.send(&Frame::Open { kind, token: 0 })?;
             return Ok(Session::new(c, service));
         }
 
@@ -508,7 +508,7 @@ impl Node {
                     continue;
                 }
             };
-            c.tx.send(&Frame::Open { kind: SessionKind::Call, cols: 0, rows: 0, token: 0 })?;
+            c.tx.send(&Frame::Open { kind: SessionKind::Call, token: 0 })?;
             c.tx.send(&call())?;
             let local_port = c.tx.get_ref().local_addr()?.port();
             match wait_reply(&mut c, &alive) {
@@ -611,7 +611,7 @@ impl Node {
         let Some(found_tx) = self.pending.lock().unwrap().get(&token).map(|(_, t)| t.clone()) else {
             bail!("the call ended");
         };
-        let open = Frame::Open { kind, cols: 80, rows: 25, token };
+        let open = Frame::Open { kind, token };
         let done = Arc::new(AtomicBool::new(false));
         let end = Instant::now() + PUNCH_TIME;
         let mut tried = Vec::new();
