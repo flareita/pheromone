@@ -152,6 +152,7 @@ impl Node {
             linked: linked.clone(),
             issued: t,
             expires: t + RECORD_LIFE,
+            extensions: Vec::new(),
         };
         let bytes = rec.sign(&self.cfg.network, &self.id);
         me.record = Some(bytes.clone());

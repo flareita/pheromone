@@ -492,6 +492,7 @@ fn own_record_elsewhere(n: &Node, issued: u64) -> Vec<u8> {
         linked: vec![],
         issued,
         expires: issued + 3600,
+        extensions: vec![],
     }
     .sign(NET, &n.id)
 }
@@ -642,6 +643,7 @@ fn local_nodes_stay_on_the_local_network() {
             linked: Vec::new(),
             issued: now(),
             expires: now() + 3600,
+            extensions: Vec::new(),
         }
         .sign(NET, &outsider)
     };

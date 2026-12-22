@@ -35,29 +35,52 @@ pub enum Endpoint {
 }
 
 impl Endpoint {
+    /// A type byte, a length byte and the data, so a node can skip a type
+    /// it does not know.
     fn write(&self, b: &mut Buf) {
         match self {
-            Endpoint::Direct(SocketAddr::V4(a)) => b.u8(EP_V4).raw(&a.ip().octets()).u16(a.port()),
-            Endpoint::Direct(SocketAddr::V6(a)) => b.u8(EP_V6).raw(&a.ip().octets()).u16(a.port()),
-            Endpoint::Via(k) => b.u8(EP_VIA).raw(k),
+            Endpoint::Direct(SocketAddr::V4(a)) => b.u8(EP_V4).u8(6).raw(&a.ip().octets()).u16(a.port()),
+            Endpoint::Direct(SocketAddr::V6(a)) => b.u8(EP_V6).u8(18).raw(&a.ip().octets()).u16(a.port()),
+            Endpoint::Via(k) => b.u8(EP_VIA).u8(32).raw(k),
         };
     }
 
-    fn read(r: &mut Rd) -> Result<Endpoint> {
-        Ok(match r.u8()? {
+    /// `None` for a type this version does not know.
+    fn read(r: &mut Rd) -> Result<Option<Endpoint>> {
+        let t = r.u8()?;
+        let len = r.u8()? as usize;
+        let data = r.take(len)?;
+        let mut d = Rd(data);
+        let e = match t {
             EP_V4 => {
-                let ip = Ipv4Addr::from(r.array::<4>()?);
-                Endpoint::Direct(SocketAddr::new(IpAddr::V4(ip), r.u16()?))
+                let ip = Ipv4Addr::from(d.array::<4>()?);
+                Endpoint::Direct(SocketAddr::new(IpAddr::V4(ip), d.u16()?))
             }
             EP_V6 => {
-                let ip = Ipv6Addr::from(r.array::<16>()?);
-                Endpoint::Direct(SocketAddr::new(IpAddr::V6(ip), r.u16()?))
+                let ip = Ipv6Addr::from(d.array::<16>()?);
+                Endpoint::Direct(SocketAddr::new(IpAddr::V6(ip), d.u16()?))
             }
-            EP_VIA => Endpoint::Via(r.array::<32>()?),
-            t => bail!("unknown endpoint type {t}"),
-        })
+            EP_VIA => Endpoint::Via(d.array::<32>()?),
+            _ => return Ok(None),
+        };
+        if !d.0.is_empty() {
+            bail!("endpoint of type {t} too long");
+        }
+        Ok(Some(e))
     }
 }
+
+/// Something a later version adds to a record: a type and its data. A
+/// node keeps the record and skips the types it does not know. The
+/// signature covers them all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Extension {
+    pub kind: u16,
+    pub data: Vec<u8>,
+}
+
+/// Most extensions in one record.
+pub const MAX_EXTENSIONS: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct Record {
@@ -70,6 +93,7 @@ pub struct Record {
     pub linked: Vec<[u8; 16]>,
     pub issued: u64,
     pub expires: u64,
+    pub extensions: Vec<Extension>,
 }
 
 impl Record {
@@ -88,6 +112,10 @@ impl Record {
             b.raw(id);
         }
         b.u64(self.issued).u64(self.expires);
+        b.u8(self.extensions.len() as u8);
+        for x in &self.extensions {
+            b.u16(x.kind).u16(x.data.len() as u16).raw(&x.data);
+        }
         b.0
     }
 
@@ -118,13 +146,28 @@ impl Record {
         if n > MAX_ENDPOINTS {
             bail!("too many endpoints");
         }
-        let endpoints = (0..n).map(|_| Endpoint::read(&mut r)).collect::<Result<Vec<_>>>()?;
+        let endpoints: Vec<Endpoint> = (0..n)
+            .map(|_| Endpoint::read(&mut r))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect();
         let n = r.u16()? as usize;
         if n > MAX_LINKED {
             bail!("too many linked users");
         }
         let linked = (0..n).map(|_| r.array::<16>()).collect::<Result<Vec<_>>>()?;
         let (issued, expires) = (r.u64()?, r.u64()?);
+        let n = r.u8()? as usize;
+        if n > MAX_EXTENSIONS {
+            bail!("too many extensions");
+        }
+        let mut extensions = Vec::with_capacity(n);
+        for _ in 0..n {
+            let kind = r.u16()?;
+            let len = r.u16()? as usize;
+            extensions.push(Extension { kind, data: r.take(len)?.to_vec() });
+        }
         let body_len = bytes.len() - r.0.len();
         let sig = r.take(SIG_LEN)?;
         if !r.0.is_empty() {
@@ -142,7 +185,7 @@ impl Record {
         // Last: the signature is the expensive check.
         key.verify(&signed(net, &bytes[..body_len]), sig)
             .map_err(|_| anyhow::anyhow!("bad record signature"))?;
-        Ok(Record { key, name, country, flags, endpoints, linked, issued, expires })
+        Ok(Record { key, name, country, flags, endpoints, linked, issued, expires, extensions })
     }
 
     pub fn fresh(&self, now: u64) -> bool {
@@ -213,6 +256,7 @@ pub mod tests {
             linked: vec![],
             issued,
             expires: issued + 3600,
+            extensions: vec![],
         };
         let bytes = rec.sign(NET, &id);
         (id, bytes)
@@ -233,6 +277,44 @@ pub mod tests {
         assert!(r.fresh(2000) && !r.fresh(5000) && !r.fresh(0));
         assert_eq!(r.direct().count(), 2);
         assert_eq!(r.via().count(), 1);
+    }
+
+    /// What a later version adds is kept and signed, and what this one
+    /// does not know is skipped, not refused.
+    #[test]
+    fn records_can_grow() {
+        let id = ident(4);
+        let rec = Record {
+            key: id.public().clone(),
+            name: "flare".into(),
+            country: String::new(),
+            flags: 0,
+            endpoints: vec![Endpoint::Via([7; 32])],
+            linked: vec![],
+            issued: 1000,
+            expires: 2000,
+            extensions: vec![Extension { kind: 9, data: b"later".to_vec() }],
+        };
+        let bytes = rec.sign(NET, &id);
+        let back = Record::decode(&bytes, NET, crate::testing::BITS).unwrap();
+        assert_eq!(back.extensions, rec.extensions);
+        let mut tampered = bytes.clone();
+        let at = bytes.len() - SIG_LEN - 2;
+        tampered[at] ^= 1;
+        assert!(Record::decode(&tampered, NET, crate::testing::BITS).is_err(), "signed");
+        // An endpoint of an unknown type, 0x33 with 3 bytes, among the
+        // known ones: the record is kept without it.
+        let mut b = Buf::default();
+        id.public().write(&mut b);
+        b.str("flare").raw(&[0, 0]).u8(0).u8(2);
+        b.u8(0x33).u8(3).raw(b"new");
+        Endpoint::Via([7; 32]).write(&mut b);
+        b.u16(0).u64(1000).u64(2000).u8(0);
+        let body = b.0;
+        let mut bytes = body.clone();
+        bytes.extend_from_slice(&id.sign(&signed(NET, &body)));
+        let back = Record::decode(&bytes, NET, crate::testing::BITS).unwrap();
+        assert_eq!(back.endpoints, vec![Endpoint::Via([7; 32])]);
     }
 
     #[test]
@@ -257,6 +339,7 @@ pub mod tests {
             linked: vec![[5; 16], [6; 16]],
             issued: 1000,
             expires: 2000,
+            extensions: vec![],
         };
         assert!(Record::decode(&good.sign(NET, &id), NET, crate::testing::BITS).is_ok());
         assert!(
