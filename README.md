@@ -47,8 +47,10 @@ fn main() -> anyhow::Result<()> {
 }
 ```
 
-* `open` takes a name, a fingerprint or an `ip:port`. For an address the
-  closure is asked whether to trust the key it finds.
+* `open` takes `name@digits`, a bare name, a fingerprint or an `ip:port`.
+  For an address the closure is asked whether to trust the key it finds.
+  When more than one node answers to what was typed, the error is an
+  `Ambiguous` with the choices.
 * A call rings as `Incoming::Ring` with the caller's name and key. Accept
   it or decline it. A caller only ever hears `not available`.
 * A session carries `Msg::App` messages whose type and bytes are yours,
@@ -66,6 +68,12 @@ fn main() -> anyhow::Result<()> {
 * **Flags.** Seven bits of the node's signed record are the application's,
   for example "takes chats". `Node::set_flags` changes them and
   `Node::colony` shows them for every node.
+* **Names.** A name is a label, not unique. A node is shown as
+  `name@digits`, such as `flare@3f9a1`, the digits being the start of its
+  fingerprint: `Node::handle`, `Node::display` and `Ant::handle` give it.
+  The key is what tells two nodes apart, and its proof of work makes a key
+  with chosen digits expensive. `Node::set_name` changes the name of a
+  running node.
 * **Routers and users.** A node reachable from the internet becomes a
   router by itself. The others link to routers and are reached through
   them. Routers introduce the two sides of a call and never carry its
@@ -75,7 +83,11 @@ fn main() -> anyhow::Result<()> {
 
 `Settings` also holds the port, the country, the seeds, the ciphers, the
 port mapping (`upnp`), `local_only` for a colony that stays on a local
-network, `listed` and `mode`. `Node::reach` tells whether the node is a
+network, `listed` and `mode`. The limits of a network are there too, each
+with its default: `key_bits` (the proof of work of every key, the same for
+every node of a network), `record_gap` (one record a minute), `max_ants`
+(the active nodes of a colony) and `links_per_ip`. `Node::colony_size` and
+`Node::shut_out` tell how full the colony is and whether it let us in. `Node::reach` tells whether the node is a
 router, linked or alone. `Node::seen` and `Node::remember_caller` give
 trust on first use. `cached_colony` reads the colony saved by the last run
 without starting a node.

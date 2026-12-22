@@ -1,4 +1,4 @@
-# pheromone protocol, version 1.0
+# pheromone protocol, version 2.0
 
 pheromone lets nodes find each other by gossip, reach each other behind NAT
 and open encrypted sessions by name or fingerprint. The application on top
@@ -20,7 +20,8 @@ Byte strings are prefixed by a `u32` length.
 * Separate networks. Nodes of different networks never talk.
 * No central server. Nodes learn about each other by gossip.
 * Nodes behind NAT, even carrier grade NAT, can be reached without a relay.
-* People see names and countries. A node's address reaches only the routers
+* People see names and countries. Names are labels, not unique: the key
+  tells two nodes apart. A node's address reaches only the routers
   it talks to and the nodes it accepted a session with, never the rest of
   the colony.
 
@@ -31,56 +32,74 @@ a session with), relaying session data, sessions of more than two nodes.
 
 Every node owns two key pairs, created on first start and stored in
 `identity.key` (mode 0600 where the system supports it) as their two 32-byte
-seeds:
+seeds followed by the `u64` nonce of its proof of work, 72 bytes:
 
 * an **Ed25519** key pair (32-byte public key, 64-byte signatures)
 * an **ML-DSA-65** key pair, FIPS 204 (1952-byte public key, 3309-byte
   signatures)
 
-From the two public keys:
+From the two public keys and the nonce:
 
-* **Key**: `SHA-256(Ed25519 public key || ML-DSA public key)`, 32 bytes. It
-  names the node everywhere a key is sent or stored: Call, Connect, links,
-  `known_nodes`.
+* **Key**: `SHA-256(Ed25519 public key || ML-DSA public key || nonce u64)`,
+  32 bytes. It names the node everywhere a key is sent or stored: Call,
+  Connect, links, `known_nodes`.
 * **Node ID**: the first 16 bytes of the key.
 * **Fingerprint**: the node ID in hex, grouped by four, for humans to compare,
   for example `3f9a 07c2 e1b4 55d0 9a1e 0c33 7f20 b6a8`.
 
+Wherever a public identity travels, in Auth and in records, it is the
+Ed25519 public key, the ML-DSA public key and the nonce, 1992 bytes.
+
+### Proof of work
+
+A key must end with `key_bits` zero bits, 24 by default and the same for
+every node of a network. The nonce is the smallest that gives them, so the
+same seeds give the same key on any computer. Finding it takes about
+2^24 hashes, a few seconds of one core, once per identity. A handshake or
+a record with a key that lacks the bits is refused.
+
+The bits are at the end of the key, outside the node ID, so the fingerprint
+stays random. They make a key with a chosen start expensive: the 5 digits
+shown after a name (see Names) cost about 2^20 identities, 2^44 hashes.
+They also make thousands of identities for one colony expensive.
+
 A **signature** is the pair of an Ed25519 signature and an ML-DSA-65
 signature over the same message, the ML-DSA one with the context string
-`antwire` in every network. It is valid only when both are. The key exchange protects
+`pheromone` in every network. It is valid only when both are. The key exchange protects
 sessions recorded today from a quantum computer tomorrow. The hybrid
 signature protects identities. The public keys travel in every record and
 a quantum computer that recovers an Ed25519 private key from its public key
 still cannot sign as that node.
 
-A node that started with an older version keeps its Ed25519 seed and gets a
-new ML-DSA seed. Its key and fingerprint change once.
+A node that started with 1.x keeps both seeds and gets the nonce. One from
+before 1.0 keeps its Ed25519 seed and gets a new ML-DSA seed. Either way its
+key and fingerprint change once.
 
 ### Names
 
 A name is one word of 3 to 16 characters from `a-z`, `0-9` and `-`, not
 starting or ending with `-`. Only ASCII is allowed so no name can imitate
-another with look-alike letters.
+another with look-alike letters. A peer whose handshake carries an invalid
+name is refused.
 
-A name is claimed with a small proof of work, done once and kept in
-`name.claim`:
+A name belongs to nobody. Two nodes may have the same name and both work.
+A node is shown as its name, `@` and the first 5 hex digits of its
+fingerprint, such as `flare@3f9a1`. When two nodes of one name start with
+the same 5 digits, each node shows them with as many digits as it takes to
+tell them apart, from what it knows.
 
-```
-SHA-256(net " v1 name " || key || name || nonce u64)
-```
+What a user types to reach a node is read in lower case:
 
-must start with 24 zero bits, a few seconds of CPU. This makes taking
-thousands of names expensive.
+* 32 hex digits, with or without spaces: the node with that node ID.
+* `name@digits`: the node whose fingerprint starts with the digits, any
+  number of them. When one node matches, it is that node whatever its name
+  now: a node that changed name is still found. When more match, the name
+  picks among them.
+* a bare name: the node with that name.
+* anything else: a host, with or without a port (see Trust).
 
-The first key seen with a name owns it. Each node remembers owners and
-refuses records that use a name owned by another key. A name nobody
-announced for 30 days is free again. A session from a key that does not own
-the name it claims is shown with a `?` after the name. A peer whose
-handshake carries an invalid name is refused.
-
-This is first come, first served as seen by each node. A new node trusts its
-neighbours about who came first. The fingerprint stays the only full proof.
+When more than one node matches, the one we talked with before (see Trust)
+is taken. Otherwise the node never guesses: it lists the matches.
 
 ### Country
 
@@ -89,18 +108,16 @@ never geolocate each other.
 
 ### Trust (TOFU)
 
-`known_nodes` maps a name to the key it had at the first session. Addresses
-are never stored.
+`known_nodes` holds the keys we talked with, each with the name it had
+last. Addresses are never stored.
 
-* Connecting by name: the expected key comes from the signed record and is
-  checked during the handshake.
-* Connecting by fingerprint: the node ID picks the record among the known
-  ones, by the first 16 bytes of its key. The rest goes as by name, with
-  the name of that record. 128 bits cannot be matched by another key.
+* Connecting by name, `name@digits` or fingerprint: the expected key comes
+  from the signed record and is checked during the handshake.
+* A key we do not know, with the name and the first 5 digits of a key we
+  know, only looks like that node: the connection stops with a loud
+  warning.
 * Connecting to a bare address (for bootstrapping): the application is
   shown the peer and confirms.
-* A name that answers with a different key than before: the connection stops
-  with a loud warning.
 
 ### Copies of one identity
 
@@ -122,12 +139,12 @@ warning and the address is never dialled again.
 
 Every node belongs to one network, named by the application with 1 to 32
 characters from `a-z`, `0-9`, `-` and `.`. The name never travels. It goes
-into the labels of the key schedule, of the Auth and record signatures and
-of the name claim, written `net` below. The labels of the network `antwire`
-are those of antwire 1.0. Nodes of different networks fail the handshake at
-the first encrypted frame and drop each other's records. This way a network
-never carries the gossip of another. The magic, the version, the rekey
-label and the ML-DSA context stay the same in every network.
+into the labels of the key schedule and of the Auth and record signatures,
+written `net` below, as `net " v2 " what`. Nodes of different networks fail
+the handshake at the first encrypted frame and drop each other's records.
+This way a network never carries the gossip of another. The magic, the
+version, the rekey label and the ML-DSA context stay the same in every
+network.
 
 ## 3. Connection and handshake
 
@@ -149,8 +166,9 @@ initiator                                   responder
     |------------------------------------------>|
 ```
 
-The drafts before 1.0 used version `1` and cannot talk to this one. A node
-closes a connection whose Hello carries another version.
+The drafts before 1.0 used version `1` and 1.x used `2`. Neither talks to
+this one. A node closes a connection whose Hello carries another version
+and says which side must update.
 
 Hello and HelloReply travel in plaintext, each preceded by its length as a
 `u32` (at most 4096 bytes). Connecting and the whole handshake must finish
@@ -161,7 +179,7 @@ within 15 seconds.
 | Field | Type | Notes |
 |---|---|---|
 | magic | 4 bytes | `AWIR` |
-| version | u8 | `2` |
+| version | u8 | `3` |
 | x25519 | 32 bytes | ephemeral public key |
 | mlkem | 1184 bytes | ML-KEM-768 encapsulation key, ephemeral |
 | nonce | 32 bytes | random |
@@ -172,7 +190,7 @@ within 15 seconds.
 | Field | Type | Notes |
 |---|---|---|
 | magic | 4 bytes | `AWIR` |
-| version | u8 | `2` |
+| version | u8 | `3` |
 | x25519 | 32 bytes | ephemeral public key |
 | mlkem_ct | 1088 bytes | ML-KEM-768 ciphertext |
 | nonce | 32 bytes | random |
@@ -187,8 +205,8 @@ appears in its own list. No match closes the connection.
 T   = SHA-256(Hello || HelloReply)                transcript hash
 IKM = X25519 shared secret || ML-KEM shared secret
 PRK = HKDF-Extract(salt = T, IKM)
-k_i = HKDF-Expand(PRK, net " v1 i2r", 32)       initiator to responder
-k_r = HKDF-Expand(PRK, net " v1 r2i", 32)       responder to initiator
+k_i = HKDF-Expand(PRK, net " v2 i2r", 32)       initiator to responder
+k_r = HKDF-Expand(PRK, net " v2 r2i", 32)       responder to initiator
 ```
 
 Both shared secrets go into the key so an attacker must break both X25519
@@ -201,12 +219,13 @@ caught by the signatures below.
 |---|---|---|
 | Ed25519 public key | 32 bytes | |
 | ML-DSA public key | 1952 bytes | |
+| nonce | u64 | the proof of work of the key |
 | name | string | a valid name, see Names |
-| signature | 64 + 3309 bytes | hybrid, over `net " v1 auth " || role || T` |
+| signature | 64 + 3309 bytes | hybrid, over `net " v2 auth " || role || T` |
 
 `role` is the byte `r` for the responder and `i` for the initiator. The
 responder authenticates first so the initiator can check the key before it
-reveals its own.
+reveals its own. A key without its proof of work is refused.
 
 ## 4. Frames
 
@@ -221,7 +240,7 @@ After the handshake every message travels in a frame:
   and a 64-bit counter that starts at 0 for each direction.
 * Associated data: the 4 length bytes.
 * Rekey: after 2^20 frames in one direction both sides replace the key with
-  `HKDF-Expand(key, "antwire v1 rekey", 32)` and reset the counter. No
+  `HKDF-Expand(key, "pheromone v2 rekey", 32)` and reset the counter. No
   message is needed.
 * Any failure (bad tag, oversize frame, counter out of step) closes the
   connection.
@@ -243,7 +262,7 @@ The plaintext of a frame is one byte of type followed by the payload.
 
 | Type | Name | Payload |
 |---|---|---|
-| 0x01 | Open | service u8, cols u16, rows u16, token u64. cols and rows are 80 and 25 in an application session as in antwire 1.0, 0 otherwise. Nobody reads them |
+| 0x01 | Open | service u8, token u64 |
 | 0x02 | Close | reason string |
 | 0x03 | Ping | empty, answered with Pong |
 | 0x04 | Pong | empty |
@@ -299,6 +318,7 @@ Records are binary.
 |---|---|---|
 | Ed25519 public key | 32 bytes | |
 | ML-DSA public key | 1952 bytes | |
+| nonce | u64 | the proof of work of the key |
 | name | string | see Names |
 | country | 2 bytes | ISO code in ASCII or two zero bytes |
 | flags | u8 | bit 2: offline. The other bits belong to the application |
@@ -306,16 +326,25 @@ Records are binary.
 | linked | u16 count, 16 bytes each | routers only: Node IDs of the users with a live link, at most 1000 |
 | issued | u64 | Unix time, strictly newer than the node's previous record |
 | expires | u64 | at most 6 hours after `issued` |
-| pow | u64 | the name claim nonce |
-| signature | 64 + 3309 bytes | hybrid, over `net " v1 record " ||` all fields above |
+| extensions | u8 count, extensions | at most 16, see below |
+| signature | 64 + 3309 bytes | hybrid, over `net " v2 record " ||` all fields above |
 
-An endpoint is a type byte followed by its data:
+An endpoint is a type byte, a length byte and its data:
 
-| Type | Data | Meaning |
-|---|---|---|
-| 4 | 4 bytes IPv4, u16 port | a router's IPv4 address |
-| 6 | 16 bytes IPv6, u16 port | a router's IPv6 address |
-| 1 | 32 bytes key | a router this node is linked to (`via`) |
+| Type | Length | Data | Meaning |
+|---|---|---|---|
+| 4 | 6 | 4 bytes IPv4, u16 port | a router's IPv4 address |
+| 6 | 18 | 16 bytes IPv6, u16 port | a router's IPv6 address |
+| 1 | 32 | 32 bytes key | a router this node is linked to (`via`) |
+
+An endpoint of another type is skipped and the record kept, so a later
+version can add types.
+
+An extension is a `u16` type, a `u16` length and its data. None is defined
+in 2.0. A node keeps the extensions of a record with the record and skips
+the types it does not know. The signature covers them, so they travel
+unchanged. A later version adds what it needs here without breaking 2.0
+nodes.
 
 A user lists only `via` endpoints. A router lists its addresses. A router
 reachable in one address family only also keeps a link to a router of the
@@ -330,10 +359,12 @@ fit in one.
 ### Presence
 
 * A **router** signs a new record every 5 minutes. When its links change it
-  signs one at once, at most once a minute. It is online while its newest record is less than
+  signs one at once. It is online while its newest record is less than
   20 minutes old and does not have the offline flag.
 * A **user** signs a new record only when something changes (routers,
-  flags, name) and at the latest 1 hour before it expires. It is online
+  flags, name) and at the latest 1 hour before it expires.
+* Every node signs at most one record a minute (`record_gap`). A change
+  that comes sooner waits. A goodbye never waits. It is online
   while its record is valid, does not have the offline flag and at least
   one router named in its `via` endpoints is online and lists the user's
   Node ID in `linked`.
@@ -349,12 +380,14 @@ spreads like any other so nobody keeps offering a node that left.
 
 ### Gossip
 
-* A record is accepted only if the signature, name, country and claim are
-  valid, it has not expired and `issued` is at most 10 minutes in the future.
-* A newer record for the same key replaces the old one.
-* Each node keeps at most 1000 records and drops the oldest first. Records
-  and name owners are saved in `ants.cache` at the end of a round when
-  something changed, at most once an hour when only times did.
+* A record is accepted only if the signature, the proof of work of the key,
+  the name and the country are valid, it has not expired and `issued` is at
+  most 10 minutes in the future.
+* A newer record for the same key replaces the old one. One whose `issued`
+  is less than a minute after the record held is refused, unless it has
+  the offline flag. One node cannot flood the colony with records.
+* Records are saved in `ants.cache` at the end of a round when something
+  changed, at most once an hour when only times did.
 * A record already held, byte for byte, is not checked again.
 * A record with addresses is shared only after confirming it. It is
   confirmed when it comes from the node itself during a handshake and we
@@ -440,13 +473,38 @@ mapping open. A link silent for 150 seconds is replaced. A link becomes a
 `via` endpoint only after the router answered its first Ping.
 
 A router accepts at most 1000 links and raises its limit of open files to
-the most the system allows. A router that refused a link with `too many
-links` is left aside for 10 minutes.
+the most the system allows. It refuses a link with:
+
+* `too many links` past 1000
+* `too many links from this address` past `links_per_ip` links from one
+  IP address, 4 by default. Loopback addresses are not counted.
+* `colony is full` from a node it holds no record of, when the colony is
+  full (see Colony)
+
+A router that refused a link for one of these reasons is left aside for 10
+minutes.
+
+### Colony
+
+A colony holds `max_ants` active nodes, 1000 by default. A node is active
+while it is online (see Presence), or when it is a user that names this
+router in its `via` endpoints. Records of nodes that left do not count.
+
+* Past `max_ants` a new record takes the place of a record of a node that
+  is not active. When every node is active it is refused. A newer record of
+  a node already held always passes.
+* A router refuses the link of a node it holds no record of with `colony is
+  full`. The node keeps trying. A seat frees up in seconds when a node
+  quits, in a few minutes when a user drops and in up to 20 minutes when a
+  router drops.
+* Each router counts what it knows, so for a few minutes the limit is soft
+  by a few nodes.
 
 ### Opening a session by name
 
-The target is a name or a fingerprint (32 hex digits, spaces ignored)
-that picks the record whose key starts with that node ID. Every session
+The target is a fingerprint, `name@digits` or a bare name, read as Names
+says, and picks one record. Several matches open nothing: the caller is
+shown them. Every session
 between two nodes opens the same way, whatever its service. Nobody connects
 to the other side before it said yes.
 
@@ -503,3 +561,5 @@ A node refuses what would let one peer take all its threads or memory:
 * more than 32 calls ringing at once
 * a second PeersRequest on a link before the first is answered
 * more than 10 Calls a minute from one key, on a router
+* more than one record a minute from one key, a goodbye aside
+* more links from one IP address than `links_per_ip`, on a router
