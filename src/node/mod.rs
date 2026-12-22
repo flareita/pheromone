@@ -1,7 +1,7 @@
 //! A running node: listening, gossip, reachability, links to routers and
 //! calls through them (SPEC.md 6).
 
-use crate::ants::Ants;
+use crate::ants::{Ants, COLONY_FULL};
 use crate::cipher::Kind as Cipher;
 use crate::handshake::{self, DialledItself, Established, Hellos, Me, Peer};
 use crate::hosts::Hosts;
@@ -104,6 +104,12 @@ pub struct Settings {
     /// Seconds between two records of one node: newer ones that come
     /// sooner are refused. 60 by default.
     pub record_gap: u64,
+    /// Active nodes the colony holds, `MAX_ANTS` by default. Past them a
+    /// router refuses the links of new nodes with "colony is full".
+    pub max_ants: usize,
+    /// Links a router takes from one IP address, `LINKS_PER_IP` by
+    /// default. Loopback addresses are not counted.
+    pub links_per_ip: usize,
     pub mode: Mode,
     /// Where the node reports what happens. Nothing by default.
     pub log: Log,
@@ -125,6 +131,8 @@ impl Settings {
             flags: 0,
             key_bits: crate::identity::DEFAULT_KEY_BITS,
             record_gap: crate::ants::RECORD_GAP,
+            max_ants: crate::ants::MAX_ANTS,
+            links_per_ip: LINKS_PER_IP,
             mode: Mode::Auto,
             log: Log::default(),
         }
@@ -162,6 +170,10 @@ const WANTED_LINKS: usize = 3;
 const MAX_LINKS_IN: usize = 1000;
 /// What a router full of links answers, and how long it is left aside.
 const TOO_MANY_LINKS: &str = "too many links";
+/// What a router answers to one address past `links_per_ip`.
+const TOO_MANY_FROM_HERE: &str = "too many links from this address";
+/// Links a router takes from one address by default.
+pub const LINKS_PER_IP: usize = 4;
 const REFUSED_HOLD: u64 = 10 * 60;
 const GOSSIP_FANOUT: usize = 3;
 /// Connections accepted and still being served, links aside: more wait
@@ -351,6 +363,9 @@ pub struct Node {
     weak: Weak<Node>,
     /// When another copy of this identity was last seen online, 0 never.
     conflict: AtomicU64,
+    /// When a router last said the colony is full, 0 when a link came
+    /// after.
+    shut_out: AtomicU64,
     /// The hellos of the handshakes we start, to tell a connection to
     /// ourselves from a copy of the identity.
     hellos: Hellos,
@@ -400,6 +415,7 @@ impl Node {
         let _ = std::fs::remove_file(dir.join("name.claim"));
         let mut ants = Ants::new(*id.public().as_bytes(), &cfg.network, cfg.key_bits);
         ants.record_gap = cfg.record_gap;
+        ants.max_ants = cfg.max_ants;
         ants.load(&dir.join("ants.cache"), now());
         let mut hosts = Hosts::default();
         hosts.load(&dir.join("hosts.cache"), now());
@@ -452,6 +468,7 @@ impl Node {
             unmapped: AtomicBool::new(false),
             weak: weak.clone(),
             conflict: AtomicU64::new(0),
+            shut_out: AtomicU64::new(0),
             hellos: Hellos::default(),
             own_addrs: Mutex::new(HashSet::new()),
         });
@@ -606,6 +623,40 @@ impl Node {
 
     pub fn flags(&self) -> u8 {
         self.flags.load(Ordering::Relaxed)
+    }
+
+    /// The nodes holding a seat in the colony, as far as this node knows,
+    /// and how many seats there are.
+    pub fn colony_size(&self) -> (usize, usize) {
+        (self.ants.lock().unwrap().active_count(now()), self.cfg.max_ants)
+    }
+
+    /// True when a router refused us because the colony is full and no
+    /// link came since. The node keeps trying.
+    pub fn shut_out(&self) -> bool {
+        let at = self.shut_out.load(Ordering::Relaxed);
+        at > 0 && now().saturating_sub(at) < REFUSED_HOLD
+    }
+
+    /// Why a router refuses a link of `key` from `addr`, if it does.
+    pub(super) fn refuse_link(&self, key: &[u8; 32], addr: &SocketAddr) -> Option<&'static str> {
+        let links = self.links_in.lock().unwrap();
+        if links.contains_key(key) {
+            return None;
+        }
+        if links.len() >= MAX_LINKS_IN {
+            return Some(TOO_MANY_LINKS);
+        }
+        let ip = addr.ip();
+        if !ip.is_loopback() && links.values().filter(|l| l.addr.ip() == ip).count() >= self.cfg.links_per_ip
+        {
+            return Some(TOO_MANY_FROM_HERE);
+        }
+        let ants = self.ants.lock().unwrap();
+        if ants.get(key).is_none() && ants.full(now()) {
+            return Some(COLONY_FULL);
+        }
+        None
     }
 
     /// Nodes behind NAT holding a link to us right now. A link silent for

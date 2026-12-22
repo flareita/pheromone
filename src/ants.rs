@@ -7,7 +7,12 @@ use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+/// Active nodes a colony holds by default. Past them a new node waits for
+/// a seat, those already in stay.
 pub const MAX_ANTS: usize = 1000;
+/// Why a router refuses a new node, and what it tells it.
+pub const COLONY_FULL: &str = "colony is full";
+
 /// Seconds between two records of one node, by their `issued`: a newer
 /// record that comes sooner is refused, unless it says goodbye. One node
 /// cannot flood the colony with records.
@@ -75,6 +80,8 @@ pub struct Ants {
     entries: HashMap<[u8; 32], Entry>,
     /// Seconds a node waits between two records, see `RECORD_GAP`.
     pub(crate) record_gap: u64,
+    /// Active nodes the colony holds, see `MAX_ANTS`.
+    pub(crate) max_ants: usize,
     epoch: u64,
     /// The last sequence number given to an entry.
     seq: u64,
@@ -94,6 +101,7 @@ impl Ants {
             bits,
             entries: HashMap::new(),
             record_gap: RECORD_GAP,
+            max_ants: MAX_ANTS,
             epoch: new_epoch(),
             seq: 0,
             dirty: false,
@@ -136,6 +144,17 @@ impl Ants {
                 anyhow::bail!("record too soon after the last one of {}", rec.name);
             }
         }
+        // Full: a new node takes the seat of one that is not active, or
+        // waits. The nodes already in stay.
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_ants {
+            let idle = self.entries.iter().find(|(_, e)| !self.active(&e.rec, now)).map(|(k, _)| *k);
+            match idle {
+                Some(k) => {
+                    self.entries.remove(&k);
+                }
+                None => anyhow::bail!("{COLONY_FULL}"),
+            }
+        }
         self.dirty = true;
         let seq = self.next_seq();
         let added = match self.entries.get_mut(&key) {
@@ -150,12 +169,6 @@ impl Ants {
                 Added::New
             }
         };
-        if self.entries.len() > MAX_ANTS {
-            let oldest = self.entries.iter().min_by_key(|(_, e)| e.rec.expires).map(|(k, _)| *k);
-            if let Some(k) = oldest {
-                self.entries.remove(&k);
-            }
-        }
         Ok(added)
     }
 
@@ -277,6 +290,25 @@ impl Ants {
                     && r.rec.linked.contains(&id)
             })
         })
+    }
+
+    /// Whether a node holds a seat: online, or a user that names us as
+    /// its router, which we vouch for ourselves.
+    pub fn active(&self, rec: &Record, t: u64) -> bool {
+        if rec.flags & FLAG_OFFLINE != 0 || !rec.fresh(t) {
+            return false;
+        }
+        rec.via().any(|k| k == self.me) || self.online(rec, t, &HashSet::new())
+    }
+
+    /// The nodes holding a seat now.
+    pub fn active_count(&self, t: u64) -> usize {
+        self.entries.values().filter(|e| self.active(&e.rec, t)).count()
+    }
+
+    /// Whether every seat is taken.
+    pub fn full(&self, t: u64) -> bool {
+        self.active_count(t) >= self.max_ants
     }
 
     /// Random fresh nodes with a direct address, optionally only confirmed
@@ -448,6 +480,33 @@ mod tests {
         let key = *ida.public().as_bytes();
         assert_eq!(ants.handle("flare", &key, 1000), crate::names::handle("flare", &key));
         assert_eq!(ants.handles(1000)[&key], crate::names::handle("flare", &key));
+    }
+
+    #[test]
+    fn a_full_colony_keeps_who_is_in() {
+        let mut ants = Ants::new([0; 32], NET, crate::testing::BITS);
+        ants.max_ants = 2;
+        let (_, a) = make(1, "alpha", direct(), 1000);
+        let (_, b) = make(2, "bravo", direct(), 1000);
+        let (_, c) = make(3, "charlie", direct(), 1000);
+        ants.add(&a, 1000).unwrap();
+        ants.add(&b, 1000).unwrap();
+        assert!(ants.full(1000));
+        let err = ants.add(&c, 1000).unwrap_err();
+        assert_eq!(err.to_string(), COLONY_FULL);
+        assert_eq!(ants.list(1000).len(), 2);
+        // A router silent for ONLINE leaves its seat to a newcomer.
+        let later = 1000 + ONLINE + 1;
+        let (_, a2) = make(1, "alpha", direct(), later);
+        ants.add(&a2, later).unwrap();
+        assert_eq!(ants.active_count(later), 1);
+        let (_, c2) = make(3, "charlie", direct(), later);
+        assert_eq!(ants.add(&c2, later).unwrap(), Added::New);
+        let names: Vec<_> = ants.list(later).iter().map(|e| e.rec.name.clone()).collect();
+        assert_eq!(names, vec!["alpha", "charlie"]);
+        // Who is in may always send a newer record.
+        let (_, a3) = make(1, "alpha", direct(), later + 1);
+        assert_eq!(ants.add(&a3, later + 1).unwrap(), Added::Updated);
     }
 
     #[test]

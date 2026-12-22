@@ -122,6 +122,39 @@ fn two_ants_of_one_name_are_both_reached() {
     assert_eq!(s.peer.key.as_bytes(), &a.key());
 }
 
+/// A router whose colony is full refuses the link of a new node, which
+/// says so. The nodes already in stay.
+#[test]
+fn a_full_colony_refuses_newcomers() {
+    let dir = fresh_dir("full-seed");
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut s = Settings::new(NET, "full-seed");
+    s.port = port;
+    s.mode = Mode::Direct;
+    s.upnp = false;
+    s.max_ants = 2;
+    let id = Identity::load_or_create(&dir.join("identity.key"), crate::testing::BITS).unwrap();
+    let (seed, _s) = Node::start(s, id, dir, false).unwrap();
+    let (a, _a) = node("full-a", Mode::Nat, Some(port));
+    let (b, _b) = node("full-b", Mode::Nat, Some(port));
+    for _ in 0..3 {
+        for n in [&a, &b] {
+            n.tick();
+        }
+    }
+    assert_eq!(seed.colony_size(), (2, 2), "{}", seed.status());
+    let (c, _c) = node("full-c", Mode::Nat, Some(port));
+    for _ in 0..2 {
+        c.tick();
+    }
+    assert!(c.shut_out(), "{}", c.status());
+    assert_eq!(c.reach(), Reach::NotYet);
+    assert!(!a.shut_out());
+    // Who is in still talks.
+    a.tick();
+    assert_eq!(seed.colony_size(), (2, 2));
+}
+
 #[test]
 fn calls_through_routers_and_hole_punching() {
     let (seed, _s0) = node("seed", Mode::Direct, None);

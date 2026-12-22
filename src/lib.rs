@@ -55,6 +55,7 @@ mod wire;
 #[cfg(any(test, feature = "test-util"))]
 pub mod testing;
 
+pub use ants::{COLONY_FULL, MAX_ANTS};
 pub use cipher::{Kind as Cipher, parse_list as parse_ciphers};
 pub use handshake::Peer;
 pub use identity::{DEFAULT_KEY_BITS, Identity, PublicId, fingerprint, parse_fingerprint};
@@ -62,8 +63,8 @@ pub use known::Seen;
 pub use log::{Level, Log};
 pub use names::{DIGITS, Target, handle, handle_with, parse_target, valid_country, valid_name};
 pub use node::{
-    Ambiguous, Ant, DEFAULT_PORT, GOODBYE_WAIT, Incoming, Mode, NO_DIRECT, NOT_AVAILABLE, Node, RING_TIMEOUT,
-    Reach, Ring, Settings, cached_colony, clean,
+    Ambiguous, Ant, DEFAULT_PORT, GOODBYE_WAIT, Incoming, LINKS_PER_IP, Mode, NO_DIRECT, NOT_AVAILABLE, Node,
+    RING_TIMEOUT, Reach, Ring, Settings, cached_colony, clean,
 };
 pub use session::{Rx, Session, Tx};
 pub use wire::{MAX_DATA, Msg, Service, is_app_type};

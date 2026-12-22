@@ -85,8 +85,11 @@ impl Node {
         match c.rx.recv()? {
             Frame::Msg(Msg::Pong) => {}
             Frame::Msg(Msg::Close(why)) => {
-                if why == TOO_MANY_LINKS {
+                if why == TOO_MANY_LINKS || why == COLONY_FULL || why == TOO_MANY_FROM_HERE {
                     self.refused.lock().unwrap().insert(key, now() + REFUSED_HOLD);
+                }
+                if why == COLONY_FULL {
+                    self.shut_out.store(now(), Ordering::Relaxed);
                 }
                 bail!("refused: {why}");
             }
@@ -107,6 +110,7 @@ impl Node {
                 announced: AtomicU64::new(0),
             },
         );
+        self.shut_out.store(0, Ordering::Relaxed);
         self.log(&format!("linked to {}", rec.name));
 
         let ping_tx = Arc::clone(&tx);

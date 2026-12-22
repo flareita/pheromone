@@ -34,12 +34,9 @@ impl Node {
         let Some(addr) = addr else { bail!("link without address") };
         let Established { tx, mut rx, peer, .. } = conn;
         let tx: SharedTx = Arc::new(Mutex::new(tx));
-        {
-            let links = self.links_in.lock().unwrap();
-            if links.len() >= MAX_LINKS_IN && !links.contains_key(&key) {
-                let _ = tx.lock().unwrap().send(&Msg::Close(TOO_MANY_LINKS.into()));
-                return Ok(());
-            }
+        if let Some(why) = self.refuse_link(&key, &addr) {
+            let _ = tx.lock().unwrap().send(&Msg::Close(why.into()));
+            return Ok(());
         }
         // A user that stops reading cannot hold the writers for ever.
         rx.get_ref().set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
