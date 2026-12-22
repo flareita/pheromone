@@ -10,7 +10,7 @@ Add it to `Cargo.toml`:
 
 ```toml
 [dependencies]
-pheromone = { git = "https://github.com/<owner>/pheromone" }
+pheromone = { git = "https://github.com/flareita/pheromone", tag = "v2.0.0" }
 ```
 
 Start a node, call another one by name and answer who calls:
