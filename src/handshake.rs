@@ -385,6 +385,26 @@ mod tests {
         assert_eq!(a.rx.recv().unwrap(), Msg::Close("ehi".into()).into());
     }
 
+    /// A node of 1.x says version 2 in its Hello and is told to update.
+    #[test]
+    fn a_hello_of_1x_is_refused() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let id = ident(2);
+            let me =
+                Me { net: "test", id: &id, name: "bob", ciphers: &Kind::ALL, key_bits: crate::testing::BITS };
+            respond(s.try_clone().unwrap(), s, &me).err().expect("refused").to_string()
+        });
+        let mut s = TcpStream::connect(addr).unwrap();
+        let mut hello = Buf::default();
+        hello.raw(MAGIC).u8(2).raw(&[9; 32]).raw(&[0; EK_LEN]).raw(&[0; 32]).str("aes256-gcm");
+        write_plain(&mut s, &hello.0).unwrap();
+        let why = server.join().unwrap();
+        assert!(why.contains("older version"), "{why}");
+    }
+
     /// Every network gets the same labels with its own name, version 2.
     #[test]
     fn labels_carry_the_network_and_version_2() {
