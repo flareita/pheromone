@@ -107,8 +107,8 @@ pub struct Settings {
     /// Active nodes the colony holds, `MAX_ANTS` by default. Past them a
     /// router refuses the links of new nodes with "colony is full".
     pub max_ants: usize,
-    /// Links a router takes from one IP address, `LINKS_PER_IP` by
-    /// default. Loopback addresses are not counted.
+    /// Links a router takes from one IPv4 address or one IPv6 /64,
+    /// `LINKS_PER_IP` by default. Loopback addresses are not counted.
     pub links_per_ip: usize,
     pub mode: Mode,
     /// Where the node reports what happens. Nothing by default.
@@ -172,8 +172,9 @@ const MAX_LINKS_IN: usize = 1000;
 const TOO_MANY_LINKS: &str = "too many links";
 /// What a router answers to one address past `links_per_ip`.
 const TOO_MANY_FROM_HERE: &str = "too many links from this address";
-/// Links a router takes from one address by default.
-pub const LINKS_PER_IP: usize = 4;
+/// Links a router takes from one address by default. Enough for an office
+/// or a carrier grade NAT behind one IPv4 address.
+pub const LINKS_PER_IP: usize = 64;
 const REFUSED_HOLD: u64 = 10 * 60;
 const GOSSIP_FANOUT: usize = 3;
 /// Connections accepted and still being served, links aside: more wait
@@ -638,7 +639,9 @@ impl Node {
         at > 0 && now().saturating_sub(at) < REFUSED_HOLD
     }
 
-    /// Why a router refuses a link of `key` from `addr`, if it does.
+    /// Why a router refuses a link of `key` from `addr`, if it does. The
+    /// limit counts one IPv4 address, or one IPv6 /64: a home gets a whole
+    /// /64 and could take a new address for each link.
     pub(super) fn refuse_link(&self, key: &[u8; 32], addr: &SocketAddr) -> Option<&'static str> {
         let links = self.links_in.lock().unwrap();
         if links.contains_key(key) {
@@ -648,7 +651,9 @@ impl Node {
             return Some(TOO_MANY_LINKS);
         }
         let ip = addr.ip();
-        if !ip.is_loopback() && links.values().filter(|l| l.addr.ip() == ip).count() >= self.cfg.links_per_ip
+        let here = place(ip);
+        if !ip.is_loopback()
+            && links.values().filter(|l| place(l.addr.ip()) == here).count() >= self.cfg.links_per_ip
         {
             return Some(TOO_MANY_FROM_HERE);
         }
@@ -915,5 +920,31 @@ mod tests {
         assert_eq!(clean("hi\x1b]0;pwned\x07\n"), "hi]0;pwned");
         assert_eq!(clean("evil\u{202e}txt.exe\u{200b}"), "eviltxt.exe");
         assert_eq!(clean("caffè 🐜"), "caffè 🐜");
+    }
+}
+
+/// What `links_per_ip` counts: the IPv4 address, or the /64 of an IPv6 one.
+fn place(ip: std::net::IpAddr) -> std::net::IpAddr {
+    use std::net::{IpAddr, Ipv6Addr};
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !((1u128 << 64) - 1))),
+        },
+        v4 => v4,
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::place;
+
+    #[test]
+    fn ipv6_counts_by_64() {
+        let p = |s: &str| place(s.parse().unwrap());
+        assert_eq!(p("2001:db8:1:2:aaaa::1"), p("2001:db8:1:2:bbbb::9"));
+        assert_ne!(p("2001:db8:1:2::1"), p("2001:db8:1:3::1"));
+        assert_eq!(p("::ffff:192.0.2.7"), p("192.0.2.7"));
+        assert_ne!(p("192.0.2.7"), p("192.0.2.8"));
     }
 }

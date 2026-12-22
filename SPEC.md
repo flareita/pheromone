@@ -477,7 +477,10 @@ the most the system allows. It refuses a link with:
 
 * `too many links` past 1000
 * `too many links from this address` past `links_per_ip` links from one
-  IP address, 4 by default. Loopback addresses are not counted.
+  IPv4 address or one IPv6 /64, 64 by default. An office or a carrier grade
+  NAT puts many nodes behind one IPv4 address. A home gets a whole /64 and
+  could take a new address for each link. Loopback addresses are not
+  counted.
 * `colony is full` from a node it holds no record of, when the colony is
   full (see Colony)
 
@@ -562,4 +565,4 @@ A node refuses what would let one peer take all its threads or memory:
 * a second PeersRequest on a link before the first is answered
 * more than 10 Calls a minute from one key, on a router
 * more than one record a minute from one key, a goodbye aside
-* more links from one IP address than `links_per_ip`, on a router
+* more links from one IPv4 address or IPv6 /64 than `links_per_ip`, on a router
