@@ -64,6 +64,8 @@ pub struct Ants {
     me: [u8; 32],
     /// The network the records must belong to.
     net: String,
+    /// The work their keys must have.
+    bits: u32,
     entries: HashMap<[u8; 32], Entry>,
     /// Name to owner key and last time the owner announced it.
     names: HashMap<String, ([u8; 32], u64)>,
@@ -79,10 +81,11 @@ pub struct Ants {
 }
 
 impl Ants {
-    pub fn new(me: [u8; 32], net: &str) -> Ants {
+    pub fn new(me: [u8; 32], net: &str, bits: u32) -> Ants {
         Ants {
             me,
             net: net.into(),
+            bits,
             entries: HashMap::new(),
             names: HashMap::new(),
             epoch: new_epoch(),
@@ -107,7 +110,7 @@ impl Ants {
     /// Adds a record. Errors explain why it was refused.
     #[cfg(test)]
     pub fn add(&mut self, bytes: &[u8], now: u64) -> Result<Added> {
-        self.add_decoded(Record::decode(bytes, &self.net)?, bytes, now)
+        self.add_decoded(Record::decode(bytes, &self.net, self.bits)?, bytes, now)
     }
 
     /// Like `add`, for a record the caller decoded with `decode`.
@@ -327,7 +330,7 @@ impl Ants {
                     // Restore without touching the name table loaded above.
                     // A record of our own, from when this identity ran
                     // elsewhere, is not a node of the colony.
-                    if let Ok(rec) = Record::decode(&b, &self.net)
+                    if let Ok(rec) = Record::decode(&b, &self.net, self.bits)
                         && rec.fresh(now)
                         && rec.key.as_bytes() != &self.me
                     {
@@ -386,7 +389,7 @@ mod tests {
 
     #[test]
     fn first_owner_keeps_the_name() {
-        let mut ants = Ants::new([0; 32], NET);
+        let mut ants = Ants::new([0; 32], NET, crate::testing::BITS);
         let (ida, a) = make(1, "flare", direct(), 1000);
         let (_, b) = make(2, "flare", direct(), 1000);
         assert_eq!(ants.add(&a, 1000).unwrap(), Added::New);
@@ -401,7 +404,7 @@ mod tests {
 
     #[test]
     fn newer_records_replace_older() {
-        let mut ants = Ants::new([0; 32], NET);
+        let mut ants = Ants::new([0; 32], NET, crate::testing::BITS);
         let (_, a1) = make(1, "flare", direct(), 1000);
         let (_, a2) = make(1, "flare", direct(), 2000);
         assert_eq!(ants.add(&a2, 2000).unwrap(), Added::New);
@@ -412,7 +415,7 @@ mod tests {
 
     #[test]
     fn renaming_frees_the_old_name() {
-        let mut ants = Ants::new([0; 32], NET);
+        let mut ants = Ants::new([0; 32], NET, crate::testing::BITS);
         let (_, a) = make(1, "flare", direct(), 1000);
         let (_, a2) = make(1, "blaze", direct(), 2000);
         ants.add(&a, 1000).unwrap();
@@ -423,7 +426,7 @@ mod tests {
 
     #[test]
     fn addresses_spread_only_once_confirmed() {
-        let mut ants = Ants::new([0; 32], NET);
+        let mut ants = Ants::new([0; 32], NET, crate::testing::BITS);
         let (id, a) = make(1, "flare", direct(), 1000);
         ants.add(&a, 1000).unwrap();
         // A user record holds no address: it spreads at once.
@@ -443,13 +446,13 @@ mod tests {
         ants.add(&u2, 1100).unwrap();
         assert_eq!(ants.since(c.cursor, 1100).records, vec![u2]);
         // A cursor from another table, as after a restart, gets everything.
-        let other = Ants::new([0; 32], NET).since(0, 1000).cursor | 1 << 63;
+        let other = Ants::new([0; 32], NET, crate::testing::BITS).since(0, 1000).cursor | 1 << 63;
         assert_eq!(ants.since(other, 1100).records.len(), 2);
     }
 
     #[test]
     fn big_answers_continue() {
-        let mut ants = Ants::new([0; 32], NET);
+        let mut ants = Ants::new([0; 32], NET, crate::testing::BITS);
         for i in 0..30u8 {
             let (_, u) = make(10 + i, &format!("user{i}"), vec![Endpoint::Via([9; 32])], 1000);
             ants.add(&u, 1000).unwrap();
@@ -469,15 +472,16 @@ mod tests {
 
     #[test]
     fn users_are_online_through_their_routers() {
-        let mut ants = Ants::new([0; 32], NET);
+        let mut ants = Ants::new([0; 32], NET, crate::testing::BITS);
         let (rid, _) = make(1, "router", direct(), 1000);
         let rkey = *rid.public().as_bytes();
         let (uid, u) = make(2, "user", vec![Endpoint::Via(rkey)], 1000);
-        let urec = Record::decode(&u, NET).unwrap();
+        let urec = Record::decode(&u, NET, crate::testing::BITS).unwrap();
         let uid16 = id_of(uid.public().as_bytes());
         let none = HashSet::new();
         let router = |linked: Vec<[u8; 16]>, issued: u64, flags: u8| {
-            let mut r = Record::decode(&make(1, "router", direct(), issued).1, NET).unwrap();
+            let mut r =
+                Record::decode(&make(1, "router", direct(), issued).1, NET, crate::testing::BITS).unwrap();
             r.linked = linked;
             r.flags = flags;
             r.sign(NET, &rid)
@@ -499,7 +503,7 @@ mod tests {
         ants.add(&router(vec![uid16], 1002, FLAG_OFFLINE), 1002).unwrap();
         assert!(!ants.online(&urec, 1002, &none));
         // A user linked to this very node.
-        let mut here = Ants::new(rkey, NET);
+        let mut here = Ants::new(rkey, NET, crate::testing::BITS);
         assert!(!here.online(&urec, 1000, &none));
         assert!(here.online(&urec, 1000, &HashSet::from([uid16])));
         here.add(&u, 1000).unwrap();
@@ -507,10 +511,10 @@ mod tests {
 
     #[test]
     fn expired_and_own_records() {
-        let mut ants = Ants::new([0; 32], NET);
+        let mut ants = Ants::new([0; 32], NET, crate::testing::BITS);
         let (id, a) = make(1, "flare", direct(), 1000);
         assert!(ants.add(&a, 1000 + 7200).is_err());
-        let mut mine = Ants::new(*id.public().as_bytes(), NET);
+        let mut mine = Ants::new(*id.public().as_bytes(), NET, crate::testing::BITS);
         assert_eq!(mine.add(&a, 1000).unwrap(), Added::Mine);
     }
 
@@ -523,7 +527,7 @@ mod tests {
 
     #[test]
     fn samples_copy_only_what_they_return() {
-        let mut ants = Ants::new([0; 32], NET);
+        let mut ants = Ants::new([0; 32], NET, crate::testing::BITS);
         for i in 0..6u8 {
             let (id, r) = make(20 + i, &format!("router{i}"), direct(), 1000);
             ants.add(&r, 1000).unwrap();
@@ -547,7 +551,7 @@ mod tests {
 
     #[test]
     fn holding_finds_the_same_bytes_only() {
-        let mut ants = Ants::new([0; 32], NET);
+        let mut ants = Ants::new([0; 32], NET, crate::testing::BITS);
         let (_, a1) = make(1, "flare", direct(), 1000);
         let (_, a2) = make(1, "flare", direct(), 2000);
         assert!(ants.holding(&a1).is_none());
@@ -564,7 +568,7 @@ mod tests {
     fn saves_only_changes() {
         let dir = temp("dirty");
         let path = dir.join("ants.cache");
-        let mut ants = Ants::new([0; 32], NET);
+        let mut ants = Ants::new([0; 32], NET, crate::testing::BITS);
         let saved = |ants: &mut Ants, t| {
             ants.save(&path, t).unwrap();
             std::fs::remove_file(&path).is_ok()
@@ -601,7 +605,7 @@ mod tests {
     fn cursors_survive_a_restart() {
         let dir = temp("epoch");
         let path = dir.join("ants.cache");
-        let mut ants = Ants::new([0; 32], NET);
+        let mut ants = Ants::new([0; 32], NET, crate::testing::BITS);
         for i in 0..5u8 {
             let (_, u) = make(10 + i, &format!("user{i}"), vec![Endpoint::Via([9; 32])], 1000);
             ants.add(&u, 1000).unwrap();
@@ -615,7 +619,7 @@ mod tests {
         let late = ants.since(cursor, 1000);
         assert_eq!(late.records, vec![lost]);
 
-        let mut back = Ants::new([0; 32], NET);
+        let mut back = Ants::new([0; 32], NET, crate::testing::BITS);
         back.load(&path, 1100);
         assert_eq!(back.list(1100).len(), 5);
         assert!(back.since(cursor, 1100).records.is_empty(), "the asker has them all");
@@ -635,14 +639,14 @@ mod tests {
         let dir = temp("old");
         let path = dir.join("ants.cache");
         let (_, u) = make(10, "user", vec![Endpoint::Via([9; 32])], 1000);
-        let mut ants = Ants::new([0; 32], NET);
+        let mut ants = Ants::new([0; 32], NET, crate::testing::BITS);
         ants.add(&u, 1000).unwrap();
         let cursor = ants.since(0, 1000).cursor;
         ants.save(&path, 1000).unwrap();
         let saved = std::fs::read_to_string(&path).unwrap();
         let reload = |text: String| {
             std::fs::write(&path, text).unwrap();
-            let mut back = Ants::new([0; 32], NET);
+            let mut back = Ants::new([0; 32], NET, crate::testing::BITS);
             back.load(&path, 1000);
             assert_eq!(back.list(1000).len(), 1, "the records load all the same");
             back.since(cursor, 1000).records.len()
@@ -675,11 +679,11 @@ mod tests {
         let (id, a) = make(1, "flare", direct(), 1000);
         let (_, b) = make(2, "other", direct(), 1000);
         // Saved by a node that knew flare, which now imports its identity.
-        let mut there = Ants::new([0; 32], NET);
+        let mut there = Ants::new([0; 32], NET, crate::testing::BITS);
         there.add(&a, 1000).unwrap();
         there.add(&b, 1000).unwrap();
         there.save(&path, 1000).unwrap();
-        let mut here = Ants::new(*id.public().as_bytes(), NET);
+        let mut here = Ants::new(*id.public().as_bytes(), NET, crate::testing::BITS);
         here.load(&path, 1000);
         let names: Vec<_> = here.list(1000).iter().map(|e| e.rec.name.clone()).collect();
         assert_eq!(names, vec!["other"]);
@@ -692,12 +696,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("antwire-ants-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ants.cache");
-        let mut ants = Ants::new([0; 32], NET);
+        let mut ants = Ants::new([0; 32], NET, crate::testing::BITS);
         let (id, a) = make(1, "flare", direct(), 1000);
         ants.add(&a, 1000).unwrap();
         ants.verify(id.public().as_bytes(), 1100);
         ants.save(&path, 1100).unwrap();
-        let mut back = Ants::new([0; 32], NET);
+        let mut back = Ants::new([0; 32], NET, crate::testing::BITS);
         back.load(&path, 1200);
         assert_eq!(back.by_name("flare").unwrap().verified, 1100);
         std::fs::remove_dir_all(dir).unwrap();

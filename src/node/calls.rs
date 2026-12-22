@@ -176,7 +176,7 @@ impl Node {
         let Frame::Call { target, kind, token, record, mut candidates } = conn.rx.recv()? else {
             bail!("expected Call")
         };
-        let rec = Record::decode(&record, &self.cfg.network)?;
+        let rec = Record::decode(&record, &self.cfg.network, self.cfg.key_bits)?;
         let from = *conn.peer.key.as_bytes();
         let caller = *rec.key.as_bytes();
         // The caller itself, or a router it named in its own signed record.
@@ -222,7 +222,9 @@ impl Node {
         let fail = |link: &SharedTx| {
             let _ = link.lock().unwrap().send(&Frame::CallFailed { token, reason: NOT_AVAILABLE.into() });
         };
-        let Ok(rec) = Record::decode(&record, &self.cfg.network) else { return fail(&link) };
+        let Ok(rec) = Record::decode(&record, &self.cfg.network, self.cfg.key_bits) else {
+            return fail(&link);
+        };
         // The link counted this call against the limit already.
         if rec.key != user.key || !rec.fresh(now()) {
             return fail(&link);
@@ -342,7 +344,7 @@ impl Node {
         tx: SharedTx,
         local_port: u16,
     ) {
-        let Ok(rec) = Record::decode(&record, &self.cfg.network) else { return };
+        let Ok(rec) = Record::decode(&record, &self.cfg.network, self.cfg.key_bits) else { return };
         if !rec.fresh(now()) {
             return;
         }

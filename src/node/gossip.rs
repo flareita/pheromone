@@ -6,7 +6,7 @@ impl Node {
     /// A record we may keep, decoded once: its signature is the costly
     /// part. In local mode every address in it must be local.
     pub(super) fn checked_record(&self, bytes: &[u8]) -> Result<Record> {
-        let rec = Record::decode(bytes, &self.cfg.network)?;
+        let rec = Record::decode(bytes, &self.cfg.network, self.cfg.key_bits)?;
         if self.cfg.local_only && !rec.direct().all(|a| is_local(&a.ip())) {
             bail!("it has an address outside the local network");
         }

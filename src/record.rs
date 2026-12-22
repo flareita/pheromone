@@ -104,12 +104,12 @@ impl Record {
 
     /// Decodes and checks everything that does not depend on the time. A
     /// record of another network fails the claim and the signature.
-    pub fn decode(bytes: &[u8], net: &str) -> Result<Record> {
+    pub fn decode(bytes: &[u8], net: &str, bits: u32) -> Result<Record> {
         if bytes.len() > MAX_RECORD {
             bail!("record too large");
         }
         let mut r = Rd(bytes);
-        let key = PublicId::read(&mut r)?;
+        let key = PublicId::read_worked(&mut r, bits)?;
         let name = r.str()?;
         let country = match r.array::<2>()? {
             [0, 0] => String::new(),
@@ -174,7 +174,7 @@ impl Record {
 pub fn key_of(bytes: &[u8]) -> Option<[u8; 32]> {
     use crate::identity::{ED_PUB_LEN, PQ_PUB_LEN};
     use sha2::Digest;
-    Some(sha2::Sha256::digest(bytes.get(..ED_PUB_LEN + PQ_PUB_LEN)?).into())
+    Some(sha2::Sha256::digest(bytes.get(..ED_PUB_LEN + PQ_PUB_LEN + 8)?).into())
 }
 
 fn signed(net: &str, body: &[u8]) -> Vec<u8> {
@@ -232,7 +232,7 @@ pub mod tests {
             Endpoint::Via([7; 32]),
         ];
         let (id, bytes) = make(1, "flare", eps.clone(), 1000);
-        let r = Record::decode(&bytes, NET).unwrap();
+        let r = Record::decode(&bytes, NET, crate::testing::BITS).unwrap();
         assert_eq!(&r.key, id.public());
         assert_eq!(r.name, "flare");
         assert_eq!(r.endpoints, eps);
@@ -247,7 +247,7 @@ pub mod tests {
         for i in [0, 40, 2000, bytes.len() - SIG_LEN - 1, bytes.len() - SIG_LEN + 3, bytes.len() - 1] {
             let mut b = bytes.clone();
             b[i] ^= 1;
-            assert!(Record::decode(&b, NET).is_err(), "byte {i}");
+            assert!(Record::decode(&b, NET, crate::testing::BITS).is_err(), "byte {i}");
         }
     }
 
@@ -265,21 +265,24 @@ pub mod tests {
             expires: 2000,
             pow: names::claim(NET, id.public().as_bytes(), "flare"),
         };
-        assert!(Record::decode(&good.sign(NET, &id), NET).is_ok());
-        assert!(Record::decode(&good.sign(NET, &id), "other").is_err(), "another network");
+        assert!(Record::decode(&good.sign(NET, &id), NET, crate::testing::BITS).is_ok());
+        assert!(
+            Record::decode(&good.sign(NET, &id), "other", crate::testing::BITS).is_err(),
+            "another network"
+        );
         let mut r = good.clone();
         r.name = "Flare".into();
-        assert!(Record::decode(&r.sign(NET, &id), NET).is_err());
+        assert!(Record::decode(&r.sign(NET, &id), NET, crate::testing::BITS).is_err());
         let mut r = good.clone();
         r.country = "XX".into();
-        assert!(Record::decode(&r.sign(NET, &id), NET).is_err());
+        assert!(Record::decode(&r.sign(NET, &id), NET, crate::testing::BITS).is_err());
         let mut r = good.clone();
         r.expires = r.issued + MAX_LIFE + 1;
-        assert!(Record::decode(&r.sign(NET, &id), NET).is_err());
+        assert!(Record::decode(&r.sign(NET, &id), NET, crate::testing::BITS).is_err());
         let mut r = good.clone();
         r.name = "other".into(); // claim was for "flare"
         if !names::check_claim(NET, id.public().as_bytes(), "other", r.pow) {
-            assert!(Record::decode(&r.sign(NET, &id), NET).is_err());
+            assert!(Record::decode(&r.sign(NET, &id), NET, crate::testing::BITS).is_err());
         }
     }
 }

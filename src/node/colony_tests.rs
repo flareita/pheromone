@@ -213,7 +213,7 @@ fn networks_stay_apart() {
     let mut s = Settings::new("elsewhere", "stranger");
     (s.port, s.mode, s.upnp) = (0, Mode::Direct, false);
     s.seeds = vec![format!("127.0.0.1:{}", ours.port())];
-    let id = Identity::load_or_create(&dir.join("identity.key")).unwrap();
+    let id = Identity::load_or_create(&dir.join("identity.key"), crate::testing::BITS).unwrap();
     let (theirs, _t) = Node::start(s, id, dir, false).unwrap();
     theirs.tick();
     assert!(theirs.colony().is_empty() && ours.colony().is_empty());
@@ -285,7 +285,7 @@ fn the_only_router_with_itself_as_seed_is_online(mode: Mode, name: &str) {
     s.mode = mode;
     s.upnp = false;
     s.seeds = vec![format!("127.0.0.1:{port}")];
-    let id = Identity::load_or_create(&dir.join("identity.key")).unwrap();
+    let id = Identity::load_or_create(&dir.join("identity.key"), crate::testing::BITS).unwrap();
     let (lonely, _l) = Node::start(s, id, dir, false).unwrap();
     assert_eq!(lonely.port(), port);
 
@@ -408,7 +408,7 @@ fn records_of_an_earlier_run_are_no_copy() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut s = Settings::new(NET, "hidden");
     (s.port, s.country, s.mode, s.upnp, s.listed) = (0, "IT".into(), Mode::Direct, false, false);
-    let id = Identity::load_or_create(&dir.join("identity.key")).unwrap();
+    let id = Identity::load_or_create(&dir.join("identity.key"), crate::testing::BITS).unwrap();
     let (hidden, _h) = Node::start(s, id, dir, false).unwrap();
     hidden.take_peers([9; 32], 0, vec![own_record_elsewhere(&hidden, now())]);
     assert!(!hidden.identity_conflict(), "{}", hidden.status());
@@ -429,8 +429,15 @@ fn a_node_off_for_days_finds_the_colony_without_seeds() {
     z.tick();
     assert!(z.colony().iter().any(|c| c.name == "plaza"));
     let dir = z.dir.clone();
-    assert_eq!(cached_colony(NET, &dir, &z.id).len(), 1, "the cache is readable without a node");
-    assert!(cached_colony("elsewhere", &dir, &z.id).is_empty(), "records of another network");
+    assert_eq!(
+        cached_colony(NET, crate::testing::BITS, &dir, &z.id).len(),
+        1,
+        "the cache is readable without a node"
+    );
+    assert!(
+        cached_colony("elsewhere", crate::testing::BITS, &dir, &z.id).is_empty(),
+        "records of another network"
+    );
     drop(z);
     // Every record expired while it was off and the seed is gone.
     std::fs::remove_file(dir.join("ants.cache")).unwrap();
@@ -506,7 +513,7 @@ fn local_node(name: &str, mode: Mode, seed: Option<u16>) -> (Arc<Node>, mpsc::Re
     let mut s = Settings::new(NET, name);
     (s.port, s.mode, s.upnp, s.local_only) = (0, mode, false, true);
     s.seeds = seed.map(|p| vec![format!("127.0.0.1:{p}")]).unwrap_or_default();
-    let id = Identity::load_or_create(&dir.join("identity.key")).unwrap();
+    let id = Identity::load_or_create(&dir.join("identity.key"), crate::testing::BITS).unwrap();
     Node::start(s, id, dir, false).unwrap()
 }
 
@@ -582,7 +589,7 @@ fn live_probe() {
     s.listed = false;
     s.log = Log::new(|_, m| eprintln!("· {m}"));
     s.seeds = vec![seed];
-    let id = Identity::load_or_create(&dir.join("identity.key")).unwrap();
+    let id = Identity::load_or_create(&dir.join("identity.key"), crate::testing::BITS).unwrap();
     let (n, _s) = Node::start(s, id, dir.clone(), false).unwrap();
     n.tick();
     for a in n.colony() {
@@ -644,8 +651,8 @@ fn open_links(router: SocketAddr, first: usize, n: usize) -> Vec<(usize, Conn)> 
 fn open_link(router: SocketAddr, i: usize, ciphers: &[Cipher]) -> Conn {
     let mut seed = [0u8; 32];
     seed[..8].copy_from_slice(&(i as u64 + 1000).to_be_bytes());
-    let id = Identity::from_seeds(&seed, &seed);
-    let me = Me { net: NET, id: &id, name: "load", ciphers };
+    let id = Identity::worked(&seed, &seed, crate::testing::BITS);
+    let me = Me { net: NET, id: &id, name: "load", ciphers, key_bits: crate::testing::BITS };
     let s = TcpStream::connect(router).unwrap();
     let mut c = handshake::initiate(s.try_clone().unwrap(), s, &me, |_| Ok(())).unwrap();
     c.tx.send(&Frame::Open { kind: SessionKind::Link, token: 0 }).unwrap();
@@ -706,7 +713,7 @@ fn one_thread_reads_every_link() {
 fn a_gossip_session_cannot_last_for_ever() {
     let (hub, _h) = node("chatty", Mode::Direct, None);
     let id = crate::testing::ident(42);
-    let me = Me { net: NET, id: &id, name: "talker", ciphers: &Cipher::ALL };
+    let me = Me { net: NET, id: &id, name: "talker", ciphers: &Cipher::ALL, key_bits: crate::testing::BITS };
     let s = TcpStream::connect(("127.0.0.1", hub.port())).unwrap();
     let mut c = handshake::initiate(s.try_clone().unwrap(), s, &me, |_| Ok(())).unwrap();
     c.tx.send(&Frame::Open { kind: SessionKind::Gossip, token: 0 }).unwrap();

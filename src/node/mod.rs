@@ -98,6 +98,9 @@ pub struct Settings {
     /// What the application announces in the record, bit 4 aside: see
     /// `Node::set_flags`.
     pub flags: u8,
+    /// Zero bits every key of the network must end with, the same for
+    /// every node of a network. `DEFAULT_KEY_BITS` by default.
+    pub key_bits: u32,
     pub mode: Mode,
     /// Where the node reports what happens. Nothing by default.
     pub log: Log,
@@ -117,6 +120,7 @@ impl Settings {
             ciphers: Cipher::ALL.to_vec(),
             seeds: Vec::new(),
             flags: 0,
+            key_bits: crate::identity::DEFAULT_KEY_BITS,
             mode: Mode::Auto,
             log: Log::default(),
         }
@@ -196,8 +200,8 @@ impl Ant {
 
 /// The known nodes saved by a node of `network` that ran in `dir`, read
 /// without starting one: online ones first, then by name.
-pub fn cached_colony(network: &str, dir: &std::path::Path, id: &Identity) -> Vec<Ant> {
-    let mut ants = Ants::new(*id.public().as_bytes(), network);
+pub fn cached_colony(network: &str, key_bits: u32, dir: &std::path::Path, id: &Identity) -> Vec<Ant> {
+    let mut ants = Ants::new(*id.public().as_bytes(), network, key_bits);
     let t = now();
     ants.load(&dir.join("ants.cache"), t);
     shown(&ants, t, &Default::default())
@@ -352,9 +356,12 @@ impl Node {
         if cfg.ciphers.is_empty() {
             bail!("no cipher to offer");
         }
+        if id.public().work() < cfg.key_bits {
+            bail!("the identity has {} bits of work, the network asks {}", id.public().work(), cfg.key_bits);
+        }
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let pow = load_or_claim(&dir, &id, &cfg.network, &cfg.name, &cfg.log)?;
-        let mut ants = Ants::new(*id.public().as_bytes(), &cfg.network);
+        let mut ants = Ants::new(*id.public().as_bytes(), &cfg.network, cfg.key_bits);
         ants.load(&dir.join("ants.cache"), now());
         let mut hosts = Hosts::default();
         hosts.load(&dir.join("hosts.cache"), now());
@@ -604,7 +611,13 @@ impl Node {
     // ------------------------------------------------------------ handshakes
 
     fn me(&self) -> Me<'_> {
-        Me { net: &self.cfg.network, id: &self.id, name: &self.cfg.name, ciphers: &self.cfg.ciphers }
+        Me {
+            net: &self.cfg.network,
+            id: &self.id,
+            name: &self.cfg.name,
+            ciphers: &self.cfg.ciphers,
+            key_bits: self.cfg.key_bits,
+        }
     }
 
     fn hs_out(&self, s: TcpStream, expect: Option<[u8; 32]>) -> Result<Conn> {
@@ -794,7 +807,7 @@ mod tests {
     #[test]
     fn ants_show_the_flags_of_the_application_only() {
         let (_, bytes) = crate::record::tests::make(1, "flare", vec![], 10_000);
-        let mut rec = Record::decode(&bytes, crate::testing::NET).unwrap();
+        let mut rec = Record::decode(&bytes, crate::testing::NET, crate::testing::BITS).unwrap();
         rec.flags = 0xff;
         let a = Ant::of(&rec, false);
         assert_eq!(a.flags, !FLAG_OFFLINE);

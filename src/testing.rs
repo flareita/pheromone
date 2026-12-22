@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 /// The network of every test node.
 pub const NET: &str = "test";
 
+/// The proof of work of every test key.
+pub const BITS: u32 = crate::identity::DEFAULT_KEY_BITS;
 /// The service of `pair`.
 pub const SERVICE: Service = Service::new(1);
 
@@ -44,7 +46,7 @@ pub fn start_in(
     s.upnp = false;
     s.flags = flags;
     s.seeds = seed.map(|p| vec![format!("127.0.0.1:{p}")]).unwrap_or_default();
-    let id = Identity::load_or_create(&dir.join("identity.key")).unwrap();
+    let id = Identity::load_or_create(&dir.join("identity.key"), crate::identity::DEFAULT_KEY_BITS).unwrap();
     Node::start(s, id, dir, false).unwrap()
 }
 
@@ -57,19 +59,19 @@ pub fn pair() -> (Session, Session) {
     let bob = std::thread::spawn(move || {
         let (s, _) = l.accept().unwrap();
         let id = ident(2);
-        let me = Me { net: NET, id: &id, name: "bob", ciphers: &ciphers };
+        let me = Me { net: NET, id: &id, name: "bob", ciphers: &ciphers, key_bits: crate::testing::BITS };
         respond(s.try_clone().unwrap(), s, &me).unwrap()
     });
     let s = TcpStream::connect(addr).unwrap();
     let id = ident(1);
-    let me = Me { net: NET, id: &id, name: "alice", ciphers: &ciphers };
+    let me = Me { net: NET, id: &id, name: "alice", ciphers: &ciphers, key_bits: crate::testing::BITS };
     let alice = initiate(s.try_clone().unwrap(), s, &me, |_| Ok(())).unwrap();
     (Session::new(alice, SERVICE), Session::new(bob.join().unwrap(), SERVICE))
 }
 
-/// A fixed identity.
+/// A fixed identity, with the little work test networks ask.
 pub fn ident(b: u8) -> Identity {
-    Identity::from_seeds(&[b; 32], &[b; 32])
+    Identity::worked(&[b; 32], &[b; 32], crate::identity::DEFAULT_KEY_BITS)
 }
 
 /// Waits until `ok`, failing the test after `limit`.

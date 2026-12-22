@@ -26,6 +26,8 @@ pub struct Me<'a> {
     pub id: &'a Identity,
     pub name: &'a str,
     pub ciphers: &'a [Kind],
+    /// The work a peer's key must have.
+    pub key_bits: u32,
 }
 
 /// The label that keeps networks apart: every key and signature of a
@@ -160,7 +162,7 @@ fn initiate_from<R: Read, W: Write>(
     let mut tx = Sender::new(w, Cipher::new(kind, &k_i));
     let mut rx = Receiver::new(r, Cipher::new(kind, &k_r));
 
-    let peer = verify_auth(me.net, &rx.recv_raw().map_err(|_| other_network())?, b'r', &t)?;
+    let peer = verify_auth(me, &rx.recv_raw().map_err(|_| other_network())?, b'r', &t)?;
     check(&peer)?;
     tx.send_raw(&auth(me, b'i', &t))?;
     Ok(Established { tx, rx, peer, cipher: kind })
@@ -219,7 +221,7 @@ pub fn respond_with<R: Read, W: Write>(
     let mut rx = Receiver::new(r, Cipher::new(kind, &k_i));
 
     tx.send_raw(&auth(me, b'r', &t))?;
-    let peer = verify_auth(me.net, &rx.recv_raw().map_err(|_| other_network())?, b'i', &t)?;
+    let peer = verify_auth(me, &rx.recv_raw().map_err(|_| other_network())?, b'i', &t)?;
     Ok(Established { tx, rx, peer, cipher: kind })
 }
 
@@ -276,9 +278,13 @@ fn auth(me: &Me, role: u8, t: &[u8; 32]) -> Vec<u8> {
     b.0
 }
 
-fn verify_auth(net: &str, bytes: &[u8], role: u8, t: &[u8; 32]) -> Result<Peer> {
+fn verify_auth(me: &Me, bytes: &[u8], role: u8, t: &[u8; 32]) -> Result<Peer> {
+    let net = me.net;
     let mut rd = Rd(bytes);
     let key = PublicId::read(&mut rd).map_err(|_| anyhow!("invalid identity key"))?;
+    if key.work() < me.key_bits {
+        bail!("the peer's key lacks its proof of work");
+    }
     let name = rd.str()?;
     // Every node starts with a valid name. Any other text could pass for
     // someone else's name on a screen, or break a known_nodes line.
@@ -312,12 +318,12 @@ mod tests {
         let server = thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let id = ident(2);
-            let me = Me { net: "test", id: &id, name: "bob", ciphers: &cr };
+            let me = Me { net: "test", id: &id, name: "bob", ciphers: &cr, key_bits: crate::testing::BITS };
             respond(s.try_clone().unwrap(), s, &me)
         });
         let s = TcpStream::connect(addr).unwrap();
         let id = ident(1);
-        let me = Me { net: "test", id: &id, name: "alice", ciphers: &ci };
+        let me = Me { net: "test", id: &id, name: "alice", ciphers: &ci, key_bits: crate::testing::BITS };
         let a = initiate(s.try_clone().unwrap(), s, &me, check);
         (a, server.join().unwrap())
     }
@@ -332,12 +338,19 @@ mod tests {
         let server = thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let id = ident(1);
-            let me = Me { net: "test", id: &id, name: "alice", ciphers: &Kind::ALL };
+            let me = Me {
+                net: "test",
+                id: &id,
+                name: "alice",
+                ciphers: &Kind::ALL,
+                key_bits: crate::testing::BITS,
+            };
             respond_with(s.try_clone().unwrap(), s, &me, Some(&theirs))
         });
         let s = TcpStream::connect(addr).unwrap();
         let id = ident(1);
-        let me = Me { net: "test", id: &id, name: "alice", ciphers: &Kind::ALL };
+        let me =
+            Me { net: "test", id: &id, name: "alice", ciphers: &Kind::ALL, key_bits: crate::testing::BITS };
         let a = initiate_with(s.try_clone().unwrap(), s, &me, Some(&mine), |_| Ok(()));
         let b = server.join().unwrap();
         assert!(mine.0.lock().unwrap().is_empty(), "the hello is forgotten");
@@ -388,12 +401,14 @@ mod tests {
         let server = thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             let id = ident(2);
-            let me = Me { net: net_r, id: &id, name: name_r, ciphers: &Kind::ALL };
+            let me =
+                Me { net: net_r, id: &id, name: name_r, ciphers: &Kind::ALL, key_bits: crate::testing::BITS };
             respond(s.try_clone().unwrap(), s, &me).is_ok()
         });
         let s = TcpStream::connect(addr).unwrap();
         let id = ident(1);
-        let me = Me { net: net_i, id: &id, name: "alice", ciphers: &Kind::ALL };
+        let me =
+            Me { net: net_i, id: &id, name: "alice", ciphers: &Kind::ALL, key_bits: crate::testing::BITS };
         let a = initiate(s.try_clone().unwrap(), s, &me, |_| Ok(())).is_ok();
         (a, server.join().unwrap())
     }
@@ -449,7 +464,8 @@ mod tests {
         let server = thread::spawn(move || {
             let (s, _) = server_l.accept().unwrap();
             let id = ident(2);
-            let me = Me { net: "test", id: &id, name: "bob", ciphers: &Kind::ALL };
+            let me =
+                Me { net: "test", id: &id, name: "bob", ciphers: &Kind::ALL, key_bits: crate::testing::BITS };
             respond(s.try_clone().unwrap(), s, &me).map(|e| e.cipher)
         });
         let proxy_l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -475,7 +491,8 @@ mod tests {
         });
         let s = TcpStream::connect(proxy_addr).unwrap();
         let id = ident(1);
-        let me = Me { net: "test", id: &id, name: "alice", ciphers: &Kind::ALL };
+        let me =
+            Me { net: "test", id: &id, name: "alice", ciphers: &Kind::ALL, key_bits: crate::testing::BITS };
         assert!(initiate(s.try_clone().unwrap(), s, &me, |_| Ok(())).is_err());
         assert!(server.join().unwrap().is_err());
     }

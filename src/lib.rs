@@ -14,7 +14,7 @@
 //! # fn main() -> anyhow::Result<()> {
 //! const ECHO: Service = Service::new(1);
 //! let dir = std::path::PathBuf::from("/tmp/ant");
-//! let id = Identity::load_or_create(&dir.join("identity.key"))?;
+//! let id = Identity::load_or_create(&dir.join("identity.key"), pheromone::DEFAULT_KEY_BITS)?;
 //! let mut settings = Settings::new("echo-net", "ant-1234");
 //! settings.seeds = vec!["seed.example.org:11011".into()];
 //! let (node, incoming) = Node::start(settings, id, dir, true)?;
@@ -57,7 +57,7 @@ pub mod testing;
 
 pub use cipher::{Kind as Cipher, parse_list as parse_ciphers};
 pub use handshake::Peer;
-pub use identity::{Identity, PublicId, fingerprint, parse_fingerprint};
+pub use identity::{DEFAULT_KEY_BITS, Identity, PublicId, fingerprint, parse_fingerprint};
 pub use known::Seen;
 pub use log::{Level, Log};
 pub use names::{check_claim, claim, valid_country, valid_name};

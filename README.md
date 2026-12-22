@@ -22,7 +22,7 @@ const ECHO: Service = Service::new(1);
 
 fn main() -> anyhow::Result<()> {
     let dir = std::path::PathBuf::from("/tmp/ant");
-    let id = Identity::load_or_create(&dir.join("identity.key"))?;
+    let id = Identity::load_or_create(&dir.join("identity.key"), pheromone::DEFAULT_KEY_BITS)?;
     let mut settings = Settings::new("echo-net", "ant-1234");
     settings.seeds = vec!["seed.example.org:11011".into()];
     let (node, incoming) = Node::start(settings, id, dir, true)?;
