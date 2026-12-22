@@ -123,11 +123,21 @@ impl Node {
         // Tests sign at once, LINKED_REFRESH is 0 there.
         #[allow(clippy::absurd_extreme_comparisons)]
         let links_wait = age < LINKED_REFRESH;
+        let name = self.name();
         if let Some(r) = &me.record
             && me.endpoints == endpoints
             && me.flags == flags
+            && me.name == name
             && (me.linked == linked || links_wait)
             && age < every
+        {
+            return r.clone();
+        }
+        // Others refuse a second record within the gap: a change waits for
+        // it, a goodbye does not.
+        if let Some(r) = &me.record
+            && age < self.cfg.record_gap
+            && flags & FLAG_OFFLINE == 0
         {
             return r.clone();
         }
@@ -135,19 +145,19 @@ impl Node {
         let t = t.max(me.issued + 1);
         let rec = Record {
             key: self.id.public().clone(),
-            name: self.cfg.name.clone(),
+            name: name.clone(),
             country: self.cfg.country.clone(),
             flags,
             endpoints: endpoints.clone(),
             linked: linked.clone(),
             issued: t,
             expires: t + RECORD_LIFE,
-            pow: self.pow,
         };
         let bytes = rec.sign(&self.cfg.network, &self.id);
         me.record = Some(bytes.clone());
         me.endpoints = endpoints;
         me.flags = flags;
+        me.name = name;
         me.linked = linked;
         me.issued = t;
         bytes

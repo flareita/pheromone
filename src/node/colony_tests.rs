@@ -45,7 +45,10 @@ fn chat_through(from: &Node, to: &str, to_calls: &mpsc::Receiver<Incoming>, text
         assert_eq!(r.peer.name, from.name());
         let mut s = r.accept().unwrap();
         let mut c = calling.join().unwrap();
-        assert_eq!(c.peer.name, to);
+        // name@digits finds the node by its digits, whatever its name now.
+        if crate::identity::parse_fingerprint(to).is_none() && !to.contains('@') {
+            assert_eq!(c.peer.name, to);
+        }
         assert_eq!(s.peer.name, from.name());
         assert_eq!((c.service, s.service), (CHAT, CHAT));
         c.tx.send(&app(text)).unwrap();
@@ -54,6 +57,69 @@ fn chat_through(from: &Node, to: &str, to_calls: &mpsc::Receiver<Incoming>, text
         assert_eq!(c.rx.recv().unwrap(), app("back"));
         c
     })
+}
+
+/// A fresh folder for a node, named apart from the node's own name.
+fn fresh_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("pheromone-colony-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Two ants with one name both work: each is reached by name@digits and
+/// by fingerprint. A bare name asks which one, until we talked with one.
+/// A new name reaches the colony and the digits still find the node.
+#[test]
+fn two_ants_of_one_name_are_both_reached() {
+    let (seed, _s0) = node("twins-seed", Mode::Direct, None);
+    let p = seed.port();
+    let (a, ra) = start_in(fresh_dir("twin-a"), "twin", Mode::Nat, Some(p), 0);
+    let (b, rb) = start_in(fresh_dir("twin-b"), "twin", Mode::Nat, Some(p), 0);
+    let (caller, _rc) = node("caller", Mode::Nat, Some(p));
+    for _ in 0..3 {
+        for n in [&a, &b, &caller] {
+            n.tick();
+        }
+    }
+    let err = caller.open("twin", CHAT, |_| false).err().expect("no call");
+    let amb = err.downcast_ref::<Ambiguous>().expect("a bare name of two ants asks");
+    let mut both = vec![a.handle(), b.handle()];
+    both.sort();
+    assert_eq!(amb.choices, both);
+    let shown: Vec<String> =
+        caller.colony().into_iter().filter(|x| x.name == "twin").map(|x| x.handle).collect();
+    assert_eq!(shown.len(), 2, "{shown:?}");
+
+    let s = chat_through(&caller, &a.handle(), &ra, "hello a");
+    assert_eq!(s.peer.key.as_bytes(), &a.key());
+    assert_eq!(caller.display(&s.peer), a.handle());
+    drop(s);
+    // Only a is known: the bare name reaches it.
+    let s = chat_through(&caller, "twin", &ra, "the one I know");
+    assert_eq!(s.peer.key.as_bytes(), &a.key());
+    drop(s);
+    let s = chat_through(&caller, &b.fingerprint(), &rb, "hello b");
+    assert_eq!(s.peer.key.as_bytes(), &b.key());
+    drop(s);
+    // Both are known now: a bare name still asks.
+    assert!(caller.open("twin", CHAT, |_| false).err().expect("no call").is::<Ambiguous>());
+
+    let old = b.handle();
+    b.set_name("blaze").unwrap();
+    assert_eq!(b.name(), "blaze");
+    let name_of_b = || caller.colony().into_iter().find(|x| x.fingerprint == b.fingerprint()).unwrap().name;
+    wait_for("the new name", Duration::from_secs(10), || {
+        b.tick();
+        caller.tick();
+        name_of_b() == "blaze"
+    });
+    // The digits find the node by its old handle and its new one.
+    let s = chat_through(&caller, &old, &rb, "still you");
+    assert_eq!(s.peer.name, "blaze");
+    drop(s);
+    let s = chat_through(&caller, "twin", &ra, "only a is twin now");
+    assert_eq!(s.peer.key.as_bytes(), &a.key());
 }
 
 #[test]
@@ -353,14 +419,12 @@ fn a_nat_node_learns_nothing_from_dialling_itself() {
     assert!(!n.is_router());
 }
 
-/// A second folder holding the identity and name claim of `of`.
+/// A second folder holding the identity of `of`.
 fn copy_of(of: &Node, name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("pheromone-colony-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    for f in ["identity.key", "name.claim"] {
-        std::fs::copy(of.dir.join(f), dir.join(f)).unwrap();
-    }
+    std::fs::copy(of.dir.join("identity.key"), dir.join("identity.key")).unwrap();
     dir
 }
 
@@ -395,7 +459,6 @@ fn own_record_elsewhere(n: &Node, issued: u64) -> Vec<u8> {
         linked: vec![],
         issued,
         expires: issued + 3600,
-        pow: n.pow,
     }
     .sign(NET, &n.id)
 }
@@ -546,7 +609,6 @@ fn local_nodes_stay_on_the_local_network() {
             linked: Vec::new(),
             issued: now(),
             expires: now() + 3600,
-            pow: crate::names::claim(NET, outsider.public().as_bytes(), "outsider"),
         }
         .sign(NET, &outsider)
     };

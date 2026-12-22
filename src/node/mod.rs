@@ -5,10 +5,10 @@ use crate::ants::Ants;
 use crate::cipher::Kind as Cipher;
 use crate::handshake::{self, DialledItself, Established, Hellos, Me, Peer};
 use crate::hosts::Hosts;
-use crate::identity::{Identity, fingerprint, parse_fingerprint};
+use crate::identity::{Identity, fingerprint};
 use crate::known::{Known, Seen};
 use crate::log::{Level, Log};
-use crate::names;
+use crate::names::{self, Target};
 use crate::record::{APP_FLAGS, Endpoint, FLAG_OFFLINE, Record, now};
 use crate::session::Session;
 use crate::wire::{Frame, Msg, Sender, Service, SessionKind};
@@ -101,6 +101,9 @@ pub struct Settings {
     /// Zero bits every key of the network must end with, the same for
     /// every node of a network. `DEFAULT_KEY_BITS` by default.
     pub key_bits: u32,
+    /// Seconds between two records of one node: newer ones that come
+    /// sooner are refused. 60 by default.
+    pub record_gap: u64,
     pub mode: Mode,
     /// Where the node reports what happens. Nothing by default.
     pub log: Log,
@@ -121,6 +124,7 @@ impl Settings {
             seeds: Vec::new(),
             flags: 0,
             key_bits: crate::identity::DEFAULT_KEY_BITS,
+            record_gap: crate::ants::RECORD_GAP,
             mode: Mode::Auto,
             log: Log::default(),
         }
@@ -176,6 +180,9 @@ const MAX_RINGS: usize = 32;
 #[derive(Clone, Debug)]
 pub struct Ant {
     pub name: String,
+    /// `name@digits`, with more digits when two nodes of the same name
+    /// start with the same ones.
+    pub handle: String,
     pub fingerprint: String,
     pub country: String,
     /// What its application announced, see `Node::set_flags`.
@@ -187,9 +194,10 @@ pub struct Ant {
 impl Ant {
     /// `online` comes from `Ants::online`: a router says it itself, a user
     /// through its routers.
-    pub(crate) fn of(rec: &Record, online: bool) -> Ant {
+    pub(crate) fn of(rec: &Record, handle: String, online: bool) -> Ant {
         Ant {
             name: rec.name.clone(),
+            handle,
             fingerprint: fingerprint(&rec.key),
             country: rec.country.clone(),
             flags: rec.flags & APP_FLAGS,
@@ -210,11 +218,37 @@ pub fn cached_colony(network: &str, key_bits: u32, dir: &std::path::Path, id: &I
 /// The nodes of `ants` as they are shown: online ones first, then by name.
 /// `here` are the users linked to us, which we vouch for ourselves.
 fn shown(ants: &Ants, t: u64, here: &std::collections::HashSet<[u8; 16]>) -> Vec<Ant> {
-    let mut v: Vec<Ant> =
-        ants.list(t).into_iter().map(|e| Ant::of(&e.rec, ants.online(&e.rec, t, here))).collect();
-    v.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.name.cmp(&b.name)));
+    let handles = ants.handles(t);
+    let mut v: Vec<Ant> = ants
+        .list(t)
+        .into_iter()
+        .map(|e| {
+            Ant::of(
+                &e.rec,
+                handles.get(e.rec.key.as_bytes()).cloned().unwrap_or_default(),
+                ants.online(&e.rec, t, here),
+            )
+        })
+        .collect();
+    v.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.handle.cmp(&b.handle)));
     v
 }
+
+/// More than one node answers to what was typed. The application shows
+/// the choices, each in a form that reaches one node only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ambiguous {
+    pub typed: String,
+    pub choices: Vec<String>,
+}
+
+impl std::fmt::Display for Ambiguous {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "more than one ant answers to {}: {}", self.typed, self.choices.join(", "))
+    }
+}
+
+impl std::error::Error for Ambiguous {}
 
 /// A call we connect for: the key expected and where its connections go.
 type Pending = ([u8; 32], mpsc::Sender<Conn>);
@@ -244,6 +278,7 @@ struct MeState {
     record: Option<Vec<u8>>,
     endpoints: Vec<Endpoint>,
     flags: u8,
+    name: String,
     /// Node IDs of the users linked to us, as last signed.
     linked: Vec<[u8; 16]>,
     issued: u64,
@@ -271,7 +306,8 @@ pub struct Node {
     id: Identity,
     dir: PathBuf,
     port: u16,
-    pow: u64,
+    /// The name, which `set_name` changes while the node runs.
+    name: Mutex<String>,
     ants: Mutex<Ants>,
     /// Public nodes reached before, tried before the seeds.
     hosts: Mutex<Hosts>,
@@ -333,9 +369,9 @@ fn family(ip: &IpAddr) -> usize {
 }
 
 impl Node {
-    /// Claims the name, starts listening and, with `background`, the
-    /// maintenance loop: gossip, probes, links and the port mapping. Without
-    /// it the owner calls `tick`. `dir` keeps the caches and the name claim.
+    /// Starts listening and, with `background`, the maintenance loop:
+    /// gossip, probes, links and the port mapping. Without it the owner
+    /// calls `tick`. `dir` keeps the caches.
     /// Sessions opened by others arrive on the receiver: drop it to refuse
     /// them all.
     pub fn start(
@@ -360,8 +396,10 @@ impl Node {
             bail!("the identity has {} bits of work, the network asks {}", id.public().work(), cfg.key_bits);
         }
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let pow = load_or_claim(&dir, &id, &cfg.network, &cfg.name, &cfg.log)?;
+        // The name claim of 1.x: names belong to nobody now.
+        let _ = std::fs::remove_file(dir.join("name.claim"));
         let mut ants = Ants::new(*id.public().as_bytes(), &cfg.network, cfg.key_bits);
+        ants.record_gap = cfg.record_gap;
         ants.load(&dir.join("ants.cache"), now());
         let mut hosts = Hosts::default();
         hosts.load(&dir.join("hosts.cache"), now());
@@ -383,12 +421,13 @@ impl Node {
         };
         let (tx, rx) = mpsc::channel();
         let flags = cfg.flags & APP_FLAGS;
+        let name = cfg.name.clone();
         let node = Arc::new_cyclic(|weak| Node {
             cfg,
             id,
             dir,
             port,
-            pow,
+            name: Mutex::new(name),
             ants: Mutex::new(ants),
             hosts: Mutex::new(hosts),
             me: Mutex::new(MeState::default()),
@@ -468,8 +507,25 @@ impl Node {
         self.port
     }
 
-    pub fn name(&self) -> &str {
-        &self.cfg.name
+    /// The name, without the digits.
+    pub fn name(&self) -> String {
+        self.name.lock().unwrap().clone()
+    }
+
+    /// How others see this node: `name@digits`.
+    pub fn handle(&self) -> String {
+        names::handle(&self.name(), &self.me_key())
+    }
+
+    /// Changes the name while the node runs. The new record goes out at
+    /// once, or after `record_gap` when the last one is more recent.
+    pub fn set_name(&self, name: &str) -> Result<()> {
+        if !names::valid_name(name) {
+            bail!("name '{name}' must be one word of 3 to 16 a-z, 0-9 or -");
+        }
+        *self.name.lock().unwrap() = name.to_string();
+        self.announce_over_links();
+        Ok(())
     }
 
     pub fn country(&self) -> &str {
@@ -489,40 +545,43 @@ impl Node {
         *self.id.public().as_bytes()
     }
 
-    /// The name to show for a peer: its name, with `?` when the colony
-    /// knows that name under another key.
+    /// How to show a peer: `name@digits`, with more digits when another
+    /// node of that name starts with the same ones.
     pub fn display(&self, peer: &Peer) -> String {
-        let ants = self.ants.lock().unwrap();
-        if ants.by_name(&peer.name).is_some() && !ants.owns(&peer.name, peer.key.as_bytes()) {
-            format!("{}?", peer.name)
-        } else {
-            peer.name.clone()
-        }
+        self.ants.lock().unwrap().handle(&peer.name, peer.key.as_bytes(), now())
     }
 
-    /// Whether the key of `peer` is the one its name had at the first
-    /// session (TOFU). Unknown when `known_nodes` is unreadable.
+    /// Whether we talked with the key of `peer` before (TOFU). `Changed`
+    /// when it only looks like a node we know: the same name and digits,
+    /// another key. New when `known_nodes` is unreadable.
     pub fn seen(&self, peer: &Peer) -> Seen {
         Known::load(&self.dir.join("known_nodes")).map_or(Seen::New, |k| k.check(&peer.name, &peer.key))
     }
 
     /// After a call was accepted, remember a caller seen for the first
-    /// time. A changed key is never overwritten here.
+    /// time. A look-alike is never remembered here.
     pub fn remember_caller(&self, peer: &Peer) {
         let _ = self.remember_key(&peer.name, &peer.key);
     }
 
-    /// Remembers the key of `name` unless it had another one. What
-    /// `known_nodes` said before, read again under the lock: two sessions
-    /// that end at once must not lose each other's line.
+    /// Remembers the key of a peer, under the name it has now, unless it
+    /// only looks like a node we know. What `known_nodes` said before, read
+    /// again under the lock: two sessions that end at once must not lose
+    /// each other's line.
     fn remember_key(&self, name: &str, key: &crate::identity::PublicId) -> Result<Seen> {
         let _one = self.known.lock().unwrap();
         let mut known = Known::load(&self.dir.join("known_nodes"))?;
         let seen = known.check(name, key);
-        if seen == Seen::New {
+        if seen != Seen::Changed {
             known.remember(name, key)?;
         }
         Ok(seen)
+    }
+
+    /// The keys we talked with before.
+    fn known_keys(&self) -> Known {
+        Known::load(&self.dir.join("known_nodes"))
+            .unwrap_or_else(|_| Known::load(std::path::Path::new("")).expect("an empty list"))
     }
 
     /// Country a node announced, or empty when unknown.
@@ -610,11 +669,11 @@ impl Node {
 
     // ------------------------------------------------------------ handshakes
 
-    fn me(&self) -> Me<'_> {
+    fn me<'a>(&'a self, name: &'a str) -> Me<'a> {
         Me {
             net: &self.cfg.network,
             id: &self.id,
-            name: &self.cfg.name,
+            name,
             ciphers: &self.cfg.ciphers,
             key_bits: self.cfg.key_bits,
         }
@@ -625,7 +684,8 @@ impl Node {
         s.set_nodelay(true)?;
         let addr = s.peer_addr().ok();
         let hellos = Some(&self.hellos);
-        let done = handshake::initiate_with(s.try_clone()?, s.try_clone()?, &self.me(), hellos, |p| {
+        let name = self.name();
+        let done = handshake::initiate_with(s.try_clone()?, s.try_clone()?, &self.me(&name), hellos, |p| {
             if p.key.as_bytes() == &self.me_key() {
                 self.note_conflict("this node's key answered at another address");
             }
@@ -648,7 +708,9 @@ impl Node {
     fn hs_in(&self, s: TcpStream) -> Result<Conn> {
         s.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         s.set_nodelay(true)?;
-        let conn = handshake::respond_with(s.try_clone()?, s.try_clone()?, &self.me(), Some(&self.hellos))?;
+        let name = self.name();
+        let conn =
+            handshake::respond_with(s.try_clone()?, s.try_clone()?, &self.me(&name), Some(&self.hellos))?;
         s.set_read_timeout(None)?;
         Ok(conn)
     }
@@ -752,23 +814,6 @@ impl Drop for Served<'_> {
     }
 }
 
-fn load_or_claim(dir: &std::path::Path, id: &Identity, net: &str, name: &str, log: &Log) -> Result<u64> {
-    let path = dir.join("name.claim");
-    let key = *id.public().as_bytes();
-    if let Ok(text) = std::fs::read_to_string(&path)
-        && let Some((n, nonce)) = text.trim().split_once(' ')
-        && let Ok(nonce) = nonce.parse()
-        && n == name
-        && names::check_claim(net, &key, name, nonce)
-    {
-        return Ok(nonce);
-    }
-    log.write(Level::Info, &format!("claiming the name {name}, this takes a few seconds..."));
-    let nonce = names::claim(net, &key, name);
-    std::fs::write(&path, format!("{name} {nonce}\n"))?;
-    Ok(nonce)
-}
-
 /// Adds the configured port when `addr` has none. `[::1]` style IPv6 works.
 pub(crate) fn with_port(addr: &str, port: u16) -> String {
     if addr.parse::<std::net::Ipv6Addr>().is_ok() {
@@ -809,7 +854,7 @@ mod tests {
         let (_, bytes) = crate::record::tests::make(1, "flare", vec![], 10_000);
         let mut rec = Record::decode(&bytes, crate::testing::NET, crate::testing::BITS).unwrap();
         rec.flags = 0xff;
-        let a = Ant::of(&rec, false);
+        let a = Ant::of(&rec, "flare@00000".into(), false);
         assert_eq!(a.flags, !FLAG_OFFLINE);
         assert_eq!(a.fingerprint, fingerprint(&rec.key));
     }

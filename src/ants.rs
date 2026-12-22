@@ -1,14 +1,20 @@
-//! The colony: records of known nodes and who owns which name.
+//! The colony: records of known nodes. Names are labels: two nodes may
+//! share one, the key tells them apart.
 
 use crate::identity::id_of;
-use crate::record::{FLAG_OFFLINE, Record, hex, unhex};
+use crate::record::{FLAG_OFFLINE, Record, hex};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub const MAX_ANTS: usize = 1000;
-/// A name nobody announced for this long is free again.
-pub const NAME_HOLD: u64 = 30 * 24 * 3600;
+/// Seconds between two records of one node, by their `issued`: a newer
+/// record that comes sooner is refused, unless it says goodbye. One node
+/// cannot flood the colony with records.
+#[cfg(not(any(test, feature = "test-util")))]
+pub const RECORD_GAP: u64 = 60;
+#[cfg(any(test, feature = "test-util"))]
+pub const RECORD_GAP: u64 = 0;
 pub const MAX_SHARED: usize = 64;
 /// Bytes of records that fit in one Peers message with room to spare.
 const PEERS_BUDGET: usize = crate::wire::MAX_PLAIN - 1024;
@@ -67,8 +73,8 @@ pub struct Ants {
     /// The work their keys must have.
     bits: u32,
     entries: HashMap<[u8; 32], Entry>,
-    /// Name to owner key and last time the owner announced it.
-    names: HashMap<String, ([u8; 32], u64)>,
+    /// Seconds a node waits between two records, see `RECORD_GAP`.
+    pub(crate) record_gap: u64,
     epoch: u64,
     /// The last sequence number given to an entry.
     seq: u64,
@@ -87,7 +93,7 @@ impl Ants {
             net: net.into(),
             bits,
             entries: HashMap::new(),
-            names: HashMap::new(),
+            record_gap: RECORD_GAP,
             epoch: new_epoch(),
             seq: 0,
             dirty: false,
@@ -122,23 +128,13 @@ impl Ants {
         if !rec.fresh(now) {
             anyhow::bail!("expired record");
         }
-        match self.names.get(&rec.name) {
-            Some((owner, seen)) if *owner != key && now.saturating_sub(*seen) < NAME_HOLD => {
-                anyhow::bail!("name {} belongs to another node", rec.name);
+        if let Some(e) = self.entries.get(&key) {
+            if rec.issued <= e.rec.issued {
+                return Ok(Added::Old);
             }
-            _ => {}
-        }
-        // A node that changed name frees the old one.
-        let before = self.names.len();
-        self.names.retain(|n, (k, _)| *k != key || *n == rec.name);
-        let old = self.names.insert(rec.name.clone(), (key, now));
-        if before != self.names.len() || old.is_none_or(|(k, _)| k != key) {
-            self.dirty = true;
-        }
-        self.touched = true;
-
-        if self.entries.get(&key).is_some_and(|e| rec.issued <= e.rec.issued) {
-            return Ok(Added::Old);
+            if rec.issued < e.rec.issued + self.record_gap && rec.flags & FLAG_OFFLINE == 0 {
+                anyhow::bail!("record too soon after the last one of {}", rec.name);
+            }
         }
         self.dirty = true;
         let seq = self.next_seq();
@@ -185,14 +181,48 @@ impl Ants {
         self.entries.iter().find(|(k, _)| k[..16] == id[..]).map(|(_, e)| e)
     }
 
-    pub fn by_name(&self, name: &str) -> Option<&Entry> {
-        let (key, _) = self.names.get(name)?;
-        self.entries.get(key)
+    /// The fresh nodes called `name`.
+    pub fn named(&self, name: &str, now: u64) -> Vec<&Entry> {
+        self.entries.values().filter(|e| e.rec.name == name && e.rec.fresh(now)).collect()
     }
 
-    /// Whether `key` is the owner of `name` as far as we know.
-    pub fn owns(&self, name: &str, key: &[u8; 32]) -> bool {
-        self.names.get(name).is_some_and(|(k, _)| k == key)
+    /// The fresh nodes whose fingerprint starts with the hex digits
+    /// `prefix`, in lower case.
+    pub fn starting(&self, prefix: &str, now: u64) -> Vec<&Entry> {
+        self.entries
+            .iter()
+            .filter(|(k, e)| e.rec.fresh(now) && hex(&k[..16]).starts_with(prefix))
+            .map(|(_, e)| e)
+            .collect()
+    }
+
+    /// How to show a node: `name@digits`, with more than `DIGITS` digits
+    /// when another fresh node of that name starts with the same ones.
+    pub fn handle(&self, name: &str, key: &[u8; 32], now: u64) -> String {
+        let others: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(k, e)| *k != key && e.rec.name == name && e.rec.fresh(now))
+            .map(|(k, _)| hex(&k[..16]))
+            .collect();
+        crate::names::handle_with(name, key, digits_apart(&hex(&key[..16]), &others))
+    }
+
+    /// `handle` for every fresh node at once.
+    pub fn handles(&self, now: u64) -> HashMap<[u8; 32], String> {
+        let mut by_name: HashMap<&str, Vec<([u8; 32], String)>> = HashMap::new();
+        for (k, e) in self.entries.iter().filter(|(_, e)| e.rec.fresh(now)) {
+            by_name.entry(e.rec.name.as_str()).or_default().push((*k, hex(&k[..16])));
+        }
+        let mut out = HashMap::new();
+        for (name, keys) in by_name {
+            for (k, h) in &keys {
+                let others: Vec<String> =
+                    keys.iter().filter(|(o, _)| o != k).map(|(_, h)| h.clone()).collect();
+                out.insert(*k, crate::names::handle_with(name, k, digits_apart(h, &others)));
+            }
+        }
+        out
     }
 
     /// The shareable records that arrived after `cursor`, oldest first, as
@@ -270,10 +300,9 @@ impl Ants {
     }
 
     pub fn prune(&mut self, now: u64) {
-        let before = (self.entries.len(), self.names.len());
+        let before = self.entries.len();
         self.entries.retain(|_, e| e.rec.fresh(now));
-        self.names.retain(|_, (_, seen)| now.saturating_sub(*seen) < NAME_HOLD);
-        if before != (self.entries.len(), self.names.len()) {
+        if before != self.entries.len() {
             self.dirty = true;
         }
     }
@@ -289,9 +318,6 @@ impl Ants {
         let mut out = format!("e {} {}\n", self.epoch, self.seq);
         for e in self.entries.values() {
             out += &format!("r {} {} {}\n", hex(&e.bytes), e.verified, e.seq);
-        }
-        for (n, (k, seen)) in &self.names {
-            out += &format!("n {n} {} {seen}\n", hex(k));
         }
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, out)?;
@@ -320,14 +346,8 @@ impl Ants {
                         kept = Some((e, s & SEQ_MASK));
                     }
                 }
-                ["n", name, key, seen] => {
-                    if let (Some(k), Ok(s)) = (unhex::<32>(key), seen.parse()) {
-                        self.names.insert(name.to_string(), (k, s));
-                    }
-                }
                 ["r", bytes, verified, rest @ ..] if rest.len() <= 1 => {
                     let Some(b) = hexbytes(bytes) else { continue };
-                    // Restore without touching the name table loaded above.
                     // A record of our own, from when this identity ran
                     // elsewhere, is not a node of the colony.
                     if let Ok(rec) = Record::decode(&b, &self.net, self.bits)
@@ -364,6 +384,16 @@ impl Ants {
     }
 }
 
+/// The digits that tell the fingerprint `mine` from `others`: `DIGITS`,
+/// or more when one of them starts the same way.
+fn digits_apart(mine: &str, others: &[String]) -> usize {
+    let mut d = crate::names::DIGITS;
+    while d < mine.len() && others.iter().any(|o| o[..d] == mine[..d]) {
+        d += 1;
+    }
+    d
+}
+
 /// A random epoch: nonzero and below the bits a cursor keeps for it.
 fn new_epoch() -> u64 {
     rand::random::<u64>() >> (SEQ_BITS + 1) | 1
@@ -388,18 +418,55 @@ mod tests {
     }
 
     #[test]
-    fn first_owner_keeps_the_name() {
+    fn two_nodes_may_share_a_name() {
         let mut ants = Ants::new([0; 32], NET, crate::testing::BITS);
         let (ida, a) = make(1, "flare", direct(), 1000);
-        let (_, b) = make(2, "flare", direct(), 1000);
+        let (idb, b) = make(2, "flare", direct(), 1000);
         assert_eq!(ants.add(&a, 1000).unwrap(), Added::New);
-        assert!(ants.add(&b, 1000).is_err());
-        assert_eq!(&ants.by_name("flare").unwrap().rec.key, ida.public());
-        // After the hold time the name is free.
-        let later = 1000 + NAME_HOLD + 1;
-        ants.prune(later);
-        let (_, b2) = make(2, "flare", direct(), later);
-        assert_eq!(ants.add(&b2, later).unwrap(), Added::New);
+        assert_eq!(ants.add(&b, 1000).unwrap(), Added::New);
+        assert_eq!(ants.named("flare", 1000).len(), 2);
+        assert!(ants.named("blaze", 1000).is_empty());
+        for id in [&ida, &idb] {
+            let fp = hex(&id.public().as_bytes()[..16]);
+            let found = ants.starting(&fp[..5], 1000);
+            assert!(found.iter().any(|e| &e.rec.key == id.public()));
+            assert_eq!(ants.starting(&fp, 1000).len(), 1);
+        }
+        assert_eq!(ants.starting("", 1000).len(), 2);
+    }
+
+    #[test]
+    fn digits_grow_until_they_tell_two_apart() {
+        let o = |s: &str| s.to_string();
+        assert_eq!(digits_apart("3f9a1c00", &[]), 5);
+        assert_eq!(digits_apart("3f9a1c00", &[o("77c10000")]), 5);
+        assert_eq!(digits_apart("3f9a1c00", &[o("3f9a1700")]), 6);
+        assert_eq!(digits_apart("3f9a1c00", &[o("3f9a1c70"), o("3f9a1000")]), 7);
+        let mut ants = Ants::new([0; 32], NET, crate::testing::BITS);
+        let (ida, a) = make(1, "flare", direct(), 1000);
+        ants.add(&a, 1000).unwrap();
+        let key = *ida.public().as_bytes();
+        assert_eq!(ants.handle("flare", &key, 1000), crate::names::handle("flare", &key));
+        assert_eq!(ants.handles(1000)[&key], crate::names::handle("flare", &key));
+    }
+
+    #[test]
+    fn one_record_a_minute() {
+        let mut ants = Ants::new([0; 32], NET, crate::testing::BITS);
+        ants.record_gap = 60;
+        let (id, a) = make(1, "flare", direct(), 1000);
+        ants.add(&a, 1000).unwrap();
+        let (_, soon) = make(1, "blaze", direct(), 1030);
+        assert!(ants.add(&soon, 1030).is_err());
+        assert_eq!(ants.get(id.public().as_bytes()).unwrap().rec.name, "flare");
+        let (_, later) = make(1, "blaze", direct(), 1060);
+        assert_eq!(ants.add(&later, 1060).unwrap(), Added::Updated);
+        // Goodbye always passes.
+        let mut rec = Record::decode(&later, NET, crate::testing::BITS).unwrap();
+        rec.issued = 1061;
+        rec.flags |= FLAG_OFFLINE;
+        let bye = rec.sign(NET, &id);
+        assert_eq!(ants.add(&bye, 1061).unwrap(), Added::Updated);
     }
 
     #[test]
@@ -411,17 +478,6 @@ mod tests {
         assert_eq!(ants.add(&a1, 2000).unwrap(), Added::Old);
         let (_, a3) = make(1, "flare", direct(), 3000);
         assert_eq!(ants.add(&a3, 3000).unwrap(), Added::Updated);
-    }
-
-    #[test]
-    fn renaming_frees_the_old_name() {
-        let mut ants = Ants::new([0; 32], NET, crate::testing::BITS);
-        let (_, a) = make(1, "flare", direct(), 1000);
-        let (_, a2) = make(1, "blaze", direct(), 2000);
-        ants.add(&a, 1000).unwrap();
-        ants.add(&a2, 2000).unwrap();
-        let (_, b) = make(2, "flare", direct(), 2000);
-        assert_eq!(ants.add(&b, 2000).unwrap(), Added::New);
     }
 
     #[test]
@@ -687,7 +743,6 @@ mod tests {
         here.load(&path, 1000);
         let names: Vec<_> = here.list(1000).iter().map(|e| e.rec.name.clone()).collect();
         assert_eq!(names, vec!["other"]);
-        assert!(here.owns("flare", id.public().as_bytes()), "the name stays ours");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -703,7 +758,7 @@ mod tests {
         ants.save(&path, 1100).unwrap();
         let mut back = Ants::new([0; 32], NET, crate::testing::BITS);
         back.load(&path, 1200);
-        assert_eq!(back.by_name("flare").unwrap().verified, 1100);
+        assert_eq!(back.get(id.public().as_bytes()).unwrap().verified, 1100);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

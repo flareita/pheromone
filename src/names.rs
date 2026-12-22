@@ -1,15 +1,12 @@
-//! Node names, country codes and the proof of work that claims a name.
+//! Node names, country codes and the `name@digits` form that tells two
+//! nodes of the same name apart.
 
-use sha2::{Digest, Sha256};
+use anyhow::{Result, bail};
 
 pub const MIN_NAME: usize = 3;
 pub const MAX_NAME: usize = 16;
-
-/// Leading zero bits needed to claim a name: a few seconds of CPU, once.
-#[cfg(not(any(test, feature = "test-util")))]
-pub const POW_BITS: u32 = 24;
-#[cfg(any(test, feature = "test-util"))]
-pub const POW_BITS: u32 = 6;
+/// Hex digits of the fingerprint shown after `@`.
+pub const DIGITS: usize = 5;
 
 /// One word: 3 to 16 of `a-z`, `0-9` and `-`, not starting or ending with `-`.
 pub fn valid_name(n: &str) -> bool {
@@ -34,40 +31,53 @@ pub fn valid_country(c: &str) -> bool {
     c.is_empty() || (c.len() == 2 && COUNTRIES.split_ascii_whitespace().any(|x| x == c))
 }
 
-fn pow_hash(net: &str, key: &[u8; 32], name: &str, nonce: u64) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(crate::handshake::label(net, "name "));
-    h.update(key);
-    h.update(name.as_bytes());
-    h.update(nonce.to_be_bytes());
-    h.finalize().into()
+/// How a node is shown: its name, `@` and the first `DIGITS` hex digits
+/// of its fingerprint, such as `flare@3f9a1`.
+pub fn handle(name: &str, key: &[u8; 32]) -> String {
+    handle_with(name, key, DIGITS)
 }
 
-fn zero_bits(h: &[u8; 32]) -> u32 {
-    let mut n = 0;
-    for b in h {
-        if *b == 0 {
-            n += 8;
-        } else {
-            return n + b.leading_zeros();
+/// Like `handle`, with `digits` hex digits, at most 32.
+pub fn handle_with(name: &str, key: &[u8; 32], digits: usize) -> String {
+    let hex = crate::record::hex(&key[..16]);
+    format!("{name}@{}", &hex[..digits.min(32)])
+}
+
+/// What someone typed to reach a node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// All 32 hex digits of a fingerprint, with or without spaces.
+    Fingerprint([u8; 16]),
+    /// `name@digits`: the node whose fingerprint starts with the digits.
+    /// The name only checks.
+    Handle { name: String, digits: String },
+    /// A bare name.
+    Name(String),
+    /// Anything else: a host, with or without a port.
+    Address(String),
+}
+
+/// Reads a target. Names and digits are taken in lower case, so
+/// `Flare@3F9A1` is `flare@3f9a1`.
+pub fn parse_target(s: &str) -> Result<Target> {
+    let s = s.trim();
+    if let Some(id) = crate::identity::parse_fingerprint(s) {
+        return Ok(Target::Fingerprint(id));
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some((name, digits)) = lower.split_once('@') {
+        if !valid_name(name) {
+            bail!("'{name}' is not a name: 3 to 16 of a-z, 0-9 or -");
         }
+        if digits.is_empty() || digits.len() > 32 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("after @ come the first hex digits of the fingerprint, such as {name}@3f9a1");
+        }
+        return Ok(Target::Handle { name: name.into(), digits: digits.into() });
     }
-    n
-}
-
-/// Whether `nonce` claims `name` for `key` in the network `net`. A claim
-/// holds in its own network only.
-pub fn check_claim(net: &str, key: &[u8; 32], name: &str, nonce: u64) -> bool {
-    zero_bits(&pow_hash(net, key, name, nonce)) >= POW_BITS
-}
-
-/// Finds a nonce that claims `name` for `key` in the network `net`.
-pub fn claim(net: &str, key: &[u8; 32], name: &str) -> u64 {
-    let mut nonce: u64 = rand::random::<u32>() as u64;
-    while !check_claim(net, key, name, nonce) {
-        nonce = nonce.wrapping_add(1);
+    if valid_name(&lower) {
+        return Ok(Target::Name(lower));
     }
-    nonce
+    Ok(Target::Address(s.to_string()))
 }
 
 #[cfg(test)]
@@ -94,15 +104,28 @@ mod tests {
     }
 
     #[test]
-    fn claims() {
-        let key = [1u8; 32];
-        let n = claim("test", &key, "flare");
-        assert!(check_claim("test", &key, "flare", n));
-        // The nonce is bound to the network, the key and the name. One in
-        // 2^6 random checks passes by chance, so try a few.
-        let other = (0..8).filter(|i| check_claim("test", &[*i as u8 + 2; 32], "flare", n)).count();
-        assert!(other < 8);
-        let nets = ["one", "two", "three", "four", "five", "six", "seven", "eight"];
-        assert!(nets.iter().filter(|net| check_claim(net, &key, "flare", n)).count() < 8);
+    fn handles() {
+        let mut key = [0u8; 32];
+        key[..3].copy_from_slice(&[0x3f, 0x9a, 0x1c]);
+        assert_eq!(handle("flare", &key), "flare@3f9a1");
+        assert_eq!(handle_with("flare", &key, 6), "flare@3f9a1c");
+        assert_eq!(handle_with("flare", &key, 99).len(), "flare@".len() + 32);
+    }
+
+    #[test]
+    fn targets() {
+        let handle = |n: &str, d: &str| Target::Handle { name: n.into(), digits: d.into() };
+        assert_eq!(parse_target("flare@3f9a1").unwrap(), handle("flare", "3f9a1"));
+        assert_eq!(parse_target(" Flare@3F9A1 ").unwrap(), handle("flare", "3f9a1"));
+        assert_eq!(parse_target("flare@3").unwrap(), handle("flare", "3"));
+        assert_eq!(parse_target("Flare").unwrap(), Target::Name("flare".into()));
+        assert_eq!(parse_target("www.flare.it:11011").unwrap(), Target::Address("www.flare.it:11011".into()));
+        assert_eq!(parse_target("[::1]:5").unwrap(), Target::Address("[::1]:5".into()));
+        let fp = "3f9a 12bc 0d4e 77a1 9b20 c3f5 6e18 a0d2";
+        assert!(matches!(parse_target(fp).unwrap(), Target::Fingerprint(_)));
+        assert!(matches!(parse_target(&fp.to_uppercase()).unwrap(), Target::Fingerprint(_)));
+        for bad in ["flare@", "flare@xyz", "fl@3f9a1", "flare@3f9a1@2", "@3f9a1"] {
+            assert!(parse_target(bad).is_err(), "{bad}");
+        }
     }
 }

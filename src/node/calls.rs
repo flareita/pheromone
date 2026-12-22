@@ -396,50 +396,79 @@ impl Node {
         cancel: &AtomicBool,
     ) -> Result<Session> {
         let kind = SessionKind::App(service);
-        let id = parse_fingerprint(target);
-        if !names::valid_name(target) && id.is_none() {
-            let addr = with_port(target, self.cfg.port);
-            let a = addr.to_socket_addrs()?.next().ok_or_else(|| anyhow!("no address for {target}"))?;
-            let mut c = self.reach_addr(a, None)?;
-            self.confirm_first(&c.peer, confirm)?;
-            c.tx.send(&Frame::Open { kind, token: 0 })?;
-            return Ok(Session::new(c, service));
-        }
-
-        let ants = self.ants.lock().unwrap();
-        let rec = match &id {
-            Some(id) => {
-                ants.by_id(id).ok_or_else(|| anyhow!("no ant with the fingerprint {target} is known yet"))
+        let rec = match names::parse_target(target)? {
+            Target::Address(addr) => {
+                let addr = with_port(&addr, self.cfg.port);
+                let a = addr.to_socket_addrs()?.next().ok_or_else(|| anyhow!("no address for {target}"))?;
+                let mut c = self.reach_addr(a, None)?;
+                self.confirm_first(&c.peer, confirm)?;
+                c.tx.send(&Frame::Open { kind, token: 0 })?;
+                return Ok(Session::new(c, service));
             }
-            None => ants.by_name(target).ok_or_else(|| anyhow!("no ant called {target} is known yet")),
-        }?
-        .rec
-        .clone();
-        drop(ants);
-        // A fingerprint names the key: the name is the one its record claims.
-        let target = rec.name.as_str();
-        let changed = || {
+            t => self.resolve(&t, target)?,
+        };
+        let shown = self.ants.lock().unwrap().handle(&rec.name, rec.key.as_bytes(), now());
+        let lookalike = || {
             anyhow!(
-                "WARNING: {target} now has a different key ({}). It may be an attack. \
-                 Remove the line from known_nodes only if you know why it changed.",
+                "WARNING: {shown} only looks like the {} you talked with before: same name and digits, \
+                 another key ({}). It may be an attack.",
+                rec.name,
                 fingerprint(&rec.key)
             )
         };
         let peer = Peer { key: rec.key.clone(), name: rec.name.clone() };
         if self.seen(&peer) == Seen::Changed {
-            return Err(changed());
+            return Err(lookalike());
         }
-        let c = self.call(&rec, kind, cancel).with_context(|| format!("cannot reach {target}"))?;
+        let c = self.call(&rec, kind, cancel).with_context(|| format!("cannot reach {shown}"))?;
         if c.peer.key != rec.key {
-            bail!("{target} answered with another key");
+            bail!("{shown} answered with another key");
         }
-        if c.peer.name != target {
-            bail!("{target} answered with the name {}", c.peer.name);
-        }
-        if self.remember_key(target, &rec.key)? == Seen::Changed {
-            return Err(changed());
+        // The name may have changed since the record: the key is the node.
+        if self.remember_key(&c.peer.name, &rec.key)? == Seen::Changed {
+            return Err(lookalike());
         }
         Ok(Session::new(c, service))
+    }
+
+    /// The record of the node `target` names. A node we talked with before
+    /// wins over the others that match. When more than one is left the
+    /// error is `Ambiguous`, never a guess.
+    pub(crate) fn resolve(&self, target: &Target, typed: &str) -> Result<Record> {
+        let t = now();
+        let known = self.known_keys();
+        let ants = self.ants.lock().unwrap();
+        let pick = |found: Vec<&crate::ants::Entry>, none: String| -> Result<Record> {
+            let mine: Vec<_> = found.iter().filter(|e| known.knows(e.rec.key.as_bytes())).collect();
+            match (found.len(), mine.len()) {
+                (0, _) => Err(anyhow!(none)),
+                (1, _) => Ok(found[0].rec.clone()),
+                (_, 1) => Ok(mine[0].rec.clone()),
+                _ => {
+                    let mut choices: Vec<String> =
+                        found.iter().map(|e| ants.handle(&e.rec.name, e.rec.key.as_bytes(), t)).collect();
+                    choices.sort();
+                    Err(Ambiguous { typed: typed.to_string(), choices }.into())
+                }
+            }
+        };
+        match target {
+            Target::Fingerprint(id) => ants
+                .by_id(id)
+                .map(|e| e.rec.clone())
+                .ok_or_else(|| anyhow!("no ant with the fingerprint {typed} is known yet")),
+            Target::Handle { name, digits } => {
+                let found = ants.starting(digits, t);
+                // One node with these digits: it, whatever its name now.
+                if found.len() == 1 {
+                    return Ok(found[0].rec.clone());
+                }
+                let named: Vec<_> = found.into_iter().filter(|e| &e.rec.name == name).collect();
+                pick(named, format!("no ant {name}@{digits} is known yet"))
+            }
+            Target::Name(name) => pick(ants.named(name, t), format!("no ant called {name} is known yet")),
+            Target::Address(_) => bail!("an address names no record"),
+        }
     }
 
     /// Calls the node of `rec`: through our own router over a link when we
@@ -700,7 +729,9 @@ impl Node {
     pub(super) fn confirm_first(&self, peer: &Peer, confirm: impl FnOnce(&Peer) -> bool) -> Result<()> {
         let changed = || {
             anyhow!(
-                "WARNING: {} answered with a different key than before ({}). It may be an attack.",
+                "WARNING: {} only looks like the {} you talked with before: same name and digits, \
+                 another key ({}). It may be an attack.",
+                self.display(peer),
                 peer.name,
                 fingerprint(&peer.key)
             )

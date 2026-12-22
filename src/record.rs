@@ -70,7 +70,6 @@ pub struct Record {
     pub linked: Vec<[u8; 16]>,
     pub issued: u64,
     pub expires: u64,
-    pub pow: u64,
 }
 
 impl Record {
@@ -88,12 +87,11 @@ impl Record {
         for id in &self.linked {
             b.raw(id);
         }
-        b.u64(self.issued).u64(self.expires).u64(self.pow);
+        b.u64(self.issued).u64(self.expires);
         b.0
     }
 
-    /// Signs the record for the network `net`. The caller supplies a
-    /// valid name claim.
+    /// Signs the record for the network `net`.
     pub fn sign(&self, net: &str, id: &Identity) -> Vec<u8> {
         let body = self.body();
         let sig = id.sign(&signed(net, &body));
@@ -103,7 +101,7 @@ impl Record {
     }
 
     /// Decodes and checks everything that does not depend on the time. A
-    /// record of another network fails the claim and the signature.
+    /// record of another network fails the signature.
     pub fn decode(bytes: &[u8], net: &str, bits: u32) -> Result<Record> {
         if bytes.len() > MAX_RECORD {
             bail!("record too large");
@@ -126,7 +124,7 @@ impl Record {
             bail!("too many linked users");
         }
         let linked = (0..n).map(|_| r.array::<16>()).collect::<Result<Vec<_>>>()?;
-        let (issued, expires, pow) = (r.u64()?, r.u64()?, r.u64()?);
+        let (issued, expires) = (r.u64()?, r.u64()?);
         let body_len = bytes.len() - r.0.len();
         let sig = r.take(SIG_LEN)?;
         if !r.0.is_empty() {
@@ -141,13 +139,10 @@ impl Record {
         if expires < issued || expires - issued > MAX_LIFE {
             bail!("bad lifetime");
         }
-        if !names::check_claim(net, key.as_bytes(), &name, pow) {
-            bail!("name not claimed");
-        }
         // Last: the signature is the expensive check.
         key.verify(&signed(net, &bytes[..body_len]), sig)
             .map_err(|_| anyhow::anyhow!("bad record signature"))?;
-        Ok(Record { key, name, country, flags, endpoints, linked, issued, expires, pow })
+        Ok(Record { key, name, country, flags, endpoints, linked, issued, expires })
     }
 
     pub fn fresh(&self, now: u64) -> bool {
@@ -218,7 +213,6 @@ pub mod tests {
             linked: vec![],
             issued,
             expires: issued + 3600,
-            pow: names::claim(NET, id.public().as_bytes(), name),
         };
         let bytes = rec.sign(NET, &id);
         (id, bytes)
@@ -263,7 +257,6 @@ pub mod tests {
             linked: vec![[5; 16], [6; 16]],
             issued: 1000,
             expires: 2000,
-            pow: names::claim(NET, id.public().as_bytes(), "flare"),
         };
         assert!(Record::decode(&good.sign(NET, &id), NET, crate::testing::BITS).is_ok());
         assert!(
@@ -279,10 +272,5 @@ pub mod tests {
         let mut r = good.clone();
         r.expires = r.issued + MAX_LIFE + 1;
         assert!(Record::decode(&r.sign(NET, &id), NET, crate::testing::BITS).is_err());
-        let mut r = good.clone();
-        r.name = "other".into(); // claim was for "flare"
-        if !names::check_claim(NET, id.public().as_bytes(), "other", r.pow) {
-            assert!(Record::decode(&r.sign(NET, &id), NET, crate::testing::BITS).is_err());
-        }
     }
 }
